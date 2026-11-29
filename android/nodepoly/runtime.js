@@ -1412,9 +1412,15 @@
    * 此时用视口短边兜底（WebView 里 1 CSS px ≈ 1dp，innerWidth/innerHeight
    * 就是当前窗口尺寸），两者取较大者，宁可判成平板也不要退回拉伸。
    *
+   * 横向展开的特例：三折叠 / 阔折叠 / 折叠 iPhone 展开后是「宽>高」的横向大屏，
+   * 短边 sw 常落在 480~600dp，过不了 600 的门槛 —— 只按 sw 会被误判成手机横屏。
+   * 补一条「横向 + 短边≥480」的判据，专收这类设备。关键靠短边区分，不看宽高比：
+   * 三折叠全展开能做到 2.0:1，跟 16:9 手机横屏一样宽，区别只在短边绝对尺寸
+   * （展开 500~560dp vs 手机横屏 360~430dp）。宽高比只留 2.2 上限挡极端分屏细条。
+   *
    *   portrait  手机竖屏（sw<600）：底部导航
    *   landscape 手机横屏（sw<600）：左侧窄栏
-   *   wide      平板 / 折叠屏展开（sw≥600，横竖握持都算）：左侧宽栏 = 平板 UI
+   *   wide      平板 / 折叠屏展开（sw≥600 或横向大屏展开）：左侧宽栏 = 平板 UI
    * ================================================================== */
   const nativeInfo = { mode: null, sw: 0, bucket: '', insets: null, corners: null };
 
@@ -1435,9 +1441,10 @@
     };
   }
 
-  function bucketOf(sw) {
+  function bucketOf(sw, wideLandscape) {
     if (sw >= 840) return 'expanded';
-    if (sw >= 600) return 'medium';
+    /* 横向大屏展开虽然短边不到 600，也是大屏，档位至少给 medium */
+    if (sw >= 600 || wideLandscape) return 'medium';
     return 'compact';
   }
 
@@ -1449,13 +1456,27 @@
     return Math.max(nativeInfo.sw > 0 ? nativeInfo.sw : 0, Math.min(v.w || 0, v.h || 0));
   }
 
+  /** 横向展开大屏判定：三折叠 / 阔折叠 / 折叠 iPhone 展开后宽>高，
+   *  短边 sw 常只有 480~600dp，过不了 600 的门槛。这类设备已经是平板尺寸，
+   *  用「横向 + 短边≥480」补判为 wide。
+   *
+   *  为什么主要靠短边而不是宽高比：三折叠全展开能做到 2.0:1，跟 16:9 手机横屏
+   *  一样「长」，但短边是 560dp 而非 430dp —— 短边才是区分二者的可靠信号。
+   *  宽高比只留 2.2 的宽上限，挡住分屏拖成细条的极端情况。 */
+  function isWideLandscape(v, sw) {
+    if (!(v.w > v.h)) return false;
+    if (sw < 480) return false;
+    return v.w / v.h <= 2.2;
+  }
+
   function detectMode() {
     const v = viewportSize();
     if (!v.w || !v.h) return nativeInfo.mode || 'portrait';
     const sw = effectiveSw(v);
     /* 展开 / 平板优先：sw≥600dp 时无论横竖握持都用左侧栏的平板 UI。
-       只有 sw<600 的普通手机才按视口宽高区分横竖屏。 */
-    if (sw >= 600) return 'wide';
+       横向大屏展开（宽>高但短边只有 480~600dp）也走平板 UI，不是手机横屏。
+       只有真正的小屏才按视口宽高区分横竖屏。 */
+    if (sw >= 600 || isWideLandscape(v, sw)) return 'wide';
     if (v.w > v.h) return 'landscape'; // 不再看原生 orientation（它可能跟视口不一致）
     return 'portrait';
   }
@@ -1515,7 +1536,7 @@
     /* data-sw 必须跟 data-layout 用同一个 sw 源，否则会出现
        data-layout="wide" 配 data-sw="compact" 的自相矛盾状态。 */
     const sw = effectiveSw(v);
-    de.setAttribute('data-sw', bucketOf(sw));
+    de.setAttribute('data-sw', bucketOf(sw, isWideLandscape(v, sw)));
     window.__moreadLayout = mode;
     if (!nativeInfo.insets) { try { nativeInfo.insets = NB.call('env.insets'); } catch (e) { } }
     applyInsets(nativeInfo.insets);
@@ -1526,8 +1547,10 @@
     window.__moreadDebug = () => ({
       layout: mode,
       orientation: v.w > v.h ? 'landscape' : 'portrait',
-      sw, bucket: bucketOf(sw),
+      sw, bucket: bucketOf(sw, isWideLandscape(v, sw)),
       viewport: [v.w, v.h],
+      aspect: v.h ? +(v.w / v.h).toFixed(2) : 0,
+      wideLandscape: isWideLandscape(v, sw),
       nativeSw: nativeInfo.sw,
       insets: nativeInfo.insets,
       corners: nativeInfo.corners

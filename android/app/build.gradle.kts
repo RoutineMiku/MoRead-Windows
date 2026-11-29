@@ -25,8 +25,8 @@ android {
         applicationId = "cn.moread.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 614
-        versionName = "0.6.14"
+        versionCode = 615
+        versionName = "0.6.15"
     }
 
     signingConfigs {

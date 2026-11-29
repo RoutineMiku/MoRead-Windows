@@ -346,6 +346,11 @@ class MainActivity : AppCompatActivity() {
      *    折叠屏展开内屏后常是竖向握持（内屏接近正方形，wDp 仍 < hDp），
      *    只看横屏会把它判成 portrait，界面就只是把手机布局拉伸 —— 这正是
      *    「展开内屏没反应」的根因。sw 从折叠态的 ~360dp 跳到 700+dp 才是可靠信号。
+     *  - 横向大屏展开：三折叠 / 阔折叠 / 折叠 iPhone 展开后是「宽>高」的横向屏，
+     *    短边 sw 常落在 480~600dp，过不了 600 的门槛，只按 sw 会被误判成手机横屏。
+     *    补判据：wDp>hDp 且 sw≥480 → wide。主要靠短边区分（三折叠全展开 2.0:1，
+     *    跟 16:9 手机横屏一样长，但短边 560dp vs 430dp）；宽高比只留 2.2 上限
+     *    挡分屏细条。普通手机横屏短边只有 ~360-430dp，不会命中。
      *  - sw<600dp 且横屏 → landscape（左侧窄栏）
      *  - 其余 → portrait（底部导航）
      * sw 档位（compact/medium/expanded）另外给页面用来调栅格密度。
@@ -356,8 +361,9 @@ class MainActivity : AppCompatActivity() {
         val wDp = cfg.screenWidthDp
         val hDp = cfg.screenHeightDp
         val landscape = wDp > hDp || cfg.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val wideLandscape = wDp > hDp && hDp > 0 && sw >= 480 && wDp.toFloat() / hDp <= 2.2f
         val mode = when {
-            sw >= 600 -> "wide"
+            sw >= 600 || wideLandscape -> "wide"
             landscape -> "landscape"
             else -> "portrait"
         }
@@ -365,8 +371,10 @@ class MainActivity : AppCompatActivity() {
         return JSONObject()
             .put("mode", mode)
             .put("sw", sw)
-            .put("bucket", if (sw >= 840) "expanded" else if (sw >= 600) "medium" else "compact")
+            .put("bucket", if (sw >= 840) "expanded" else if (sw >= 600 || wideLandscape) "medium" else "compact")
             .put("landscape", landscape)
+            .put("wideLandscape", wideLandscape)
+            .put("aspect", if (hDp > 0) wDp.toFloat() / hDp else 0f)
             .put("widthDp", wDp)
             .put("heightDp", hDp)
             .put("pxWidth", metrics.widthPixels)
