@@ -138,22 +138,25 @@ html[data-layout="portrait"] .pv-read{max-height:44vh;}
 
 /* ---------------- 书架 ---------------- */
 .hero{
-  margin:2px 32px 4px;border-radius:16px;padding:20px 22px;display:flex;gap:20px;align-items:center;
+  margin:2px 32px 4px;border-radius:16px;padding:20px 22px;display:flex;gap:20px;align-items:stretch;
   position:relative;overflow:hidden;color:#eef3fb;
   background:linear-gradient(120deg,#12233f,#1d3a63 45%,#2a4c7d);
   box-shadow:0 18px 40px -26px rgba(16,32,64,.8);
 }
 .hero::after{content:"";position:absolute;right:-60px;top:-90px;width:300px;height:300px;border-radius:50%;
   background:radial-gradient(circle,rgba(120,170,255,.35),transparent 65%);}
-.hero .cover{width:96px;flex:0 0 96px;box-shadow:0 12px 26px -10px rgba(0,0,0,.7);}
-.hero-body{flex:1;min-width:0;position:relative;z-index:1;}
+/* 封面高度跟着右栏走（align-self:stretch），宽高比靠固定宽度控制：
+     右栏内容高度约 154px，96 宽刚好接近真实书封的 1:1.6，上下两端和文字、按钮齐平 */
+.hero .cover{width:96px;flex:0 0 96px;align-self:stretch;box-shadow:0 12px 26px -10px rgba(0,0,0,.7);}
+/* 右栏撑满封面高度：上面文字贴着封面顶端、下面按钮贴着封面底端，左右两侧上下齐平 */
+.hero-body{flex:1;min-width:0;position:relative;z-index:1;display:flex;flex-direction:column;}
 .hero .kicker{font-size:11px;letter-spacing:2.5px;color:#9db6db;margin-bottom:7px;}
 .hero h2{margin:0 0 5px;font-size:21px;font-family:var(--serif);font-weight:600;letter-spacing:1px;}
 .hero .meta{color:#a8bcd9;font-size:12px;margin-bottom:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .hero .prog{height:4px;border-radius:4px;background:rgba(255,255,255,.16);overflow:hidden;max-width:400px;}
 .hero .prog i{display:block;height:100%;background:linear-gradient(90deg,#7fb0ff,#c9ddff);border-radius:4px;}
 .hero .prog-txt{font-size:11px;color:#9db6db;margin-top:6px;}
-.hero-actions{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;}
+.hero-actions{display:flex;gap:8px;margin-top:auto;padding-top:12px;flex-wrap:wrap;align-items:flex-end;}
 .hero-actions .btn{flex:0 0 auto;}
 .hero .btn{background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.18);color:#fff;box-shadow:none;height:32px;}
 .hero .btn:hover{background:rgba(255,255,255,.24);}
@@ -161,11 +164,12 @@ html[data-layout="portrait"] .pv-read{max-height:44vh;}
 /* 手机窄屏：卡片左右各 32px 边距 + 22px 内边距 + 96px 封面，留给按钮的空间只剩 160 出头，
    两个按钮不换行就被 overflow:hidden 裁掉一半（「从头开始」只剩一半）。收窄边距、缩小封面，
    按钮允许换行，宁可占两行也不截断。 */
-html[data-layout="portrait"] .hero{margin:2px 14px 6px;padding:16px;gap:14px;align-items:flex-start;}
-html[data-layout="portrait"] .hero .cover{width:80px;flex:0 0 80px;}
+html[data-layout="portrait"] .hero{margin:2px 14px 6px;padding:16px;gap:14px;align-items:stretch;}
+html[data-layout="portrait"] .hero .cover{width:100px;flex:0 0 100px;}
 html[data-layout="portrait"] .hero h2{font-size:19px;letter-spacing:.5px;}
 html[data-layout="portrait"] .hero .meta{margin-bottom:10px;}
-html[data-layout="portrait"] .hero-actions .btn{height:34px;padding:0 14px;}
+html[data-layout="portrait"] .hero-actions{flex-wrap:nowrap;}
+html[data-layout="portrait"] .hero-actions .btn{height:34px;padding:0 12px;flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 
 .shelf-head{display:flex;align-items:center;gap:12px;margin:20px 32px 12px;}
 .shelf-head .line{flex:1;height:1px;background:var(--line);}
@@ -267,6 +271,20 @@ html[data-shelf-size="sm"] .book .bm{font-size:10px;}
 .row-card .t{font-size:13.5px;font-weight:600;display:flex;align-items:center;gap:8px;}
 .row-card .s{font-size:11.5px;color:var(--faint);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .row-card .act{display:flex;gap:6px;align-items:center;}
+
+/* 搜索结果卡片：封面 + 书名（主）+ 书源标签（次）
+   以前书名取错时整行只剩站点名，看不出是哪本书；现在书名第一眼，来源在下面一排标签里 */
+.res-card{align-items:flex-start;}
+.res-cover{width:44px;height:58px;flex:0 0 44px;object-fit:cover;border-radius:6px;background:#eef1f6;
+  border:1px solid var(--line);}
+.res-srcs{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px;align-items:center;}
+.chip.res-src{background:#eef4fd;border-color:#d8e5fb;color:#2a5bb8;font-size:10.5px;padding:1px 6px;
+  max-width:132px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.chip.res-src.more{background:#f4f6f9;border-color:#eceff4;color:#6b7280;}
+.chip.res-kind{font-weight:400;}
+.chip.res-n{background:#f7f9fc;border-color:#e8edf5;color:#6b7280;font-size:10.5px;padding:1px 6px;}
+.pv-tags .btn{height:26px;padding:0 10px;font-size:12px;}
+
 .dot{width:7px;height:7px;border-radius:50%;background:#c9ced6;flex:0 0 auto;}
 .dot.ok{background:#22a06b;box-shadow:0 0 0 3px rgba(34,160,107,.13);}
 .dot.err{background:#e0574b;box-shadow:0 0 0 3px rgba(224,87,75,.13);}
@@ -424,13 +442,23 @@ body.is-full .reader-top{padding-top:0;height:48px;flex:0 0 48px;}
   background:var(--r-bg);border-right:1px solid rgba(0,0,0,.06);transition:transform .22s;display:flex;
   flex-direction:column;z-index:3;box-shadow:12px 0 30px -24px rgba(0,0,0,.5);}
 .toc.open{transform:none;}
-.toc-head{padding:13px 16px 9px;font-size:11.5px;color:var(--r-dim);letter-spacing:1px;display:flex;justify-content:space-between;}
+/* 页签下面那行只留一个计数（页签名本身就是「目录」/「书签」，别再重复一遍） */
+.toc-head{padding:5px 17px 7px;font-size:11px;color:var(--r-dim);letter-spacing:.6px;display:flex;justify-content:flex-end;flex:0 0 auto;}
 .toc-list{flex:1;overflow-y:auto;padding:0 8px 14px;}
 .toc-item{padding:9px 11px;border-radius:8px;font-size:13px;font-family:var(--serif);cursor:pointer;
   display:flex;gap:8px;align-items:baseline;color:var(--r-text);}
 .toc-item:hover{background:rgba(0,0,0,.045);}
 .toc-item.on{background:rgba(43,108,224,.1);color:var(--accent);font-weight:600;}
 .toc-item span{font-size:10px;color:var(--r-dim);font-family:var(--ui);min-width:24px;}
+.toc-item span.dot{text-align:center;}
+/* 目录分组标题：卷首·附录 / 正文。粘在顶部，长目录滑到哪都知道自己在哪一组 */
+.toc-group{
+  position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:6px;
+  padding:9px 11px 6px;margin-top:2px;font-size:11px;letter-spacing:.6px;color:var(--r-dim);
+  background:linear-gradient(180deg,var(--r-bg) 76%,rgba(0,0,0,0));
+}
+.toc-group em{font-style:normal;font-size:10px;opacity:.75;}
+.toc-group::after{content:"";flex:1;height:1px;background:rgba(0,0,0,.07);}
 .toc-mask{position:absolute;left:300px;right:0;top:50px;bottom:0;display:none;}
 .toc-mask.on{display:block;}
 
@@ -488,6 +516,13 @@ body.is-full .reader-top{padding-top:0;height:48px;flex:0 0 48px;}
 .about-logo{width:84px;height:84px;border-radius:20px;box-shadow:0 10px 24px -12px rgba(20,30,50,.5);}
 .about-name{font-family:var(--serif);font-size:22px;font-weight:600;letter-spacing:4px;margin-top:6px;}
 .about-ver{font-size:12px;color:var(--faint);letter-spacing:.5px;}
+.about-upd{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;margin:9px 0 2px;}
+.about-upd span{font-size:11.5px;color:var(--muted);line-height:1.5;text-align:left;max-width:252px;}
+.upd-new{color:#c0392b !important;font-weight:600;}
+.upd-ok{color:#2e7d32 !important;}
+.upd-err{color:#c0392b !important;}
+html[data-theme="night"] .upd-new{color:#ff8f80 !important;}
+html[data-theme="night"] .upd-ok{color:#7ddb8a !important;}
 .about-desc{margin:10px 0 4px;font-size:12.5px;line-height:1.75;color:var(--muted);}
 .about-link{display:inline-flex;align-items:center;gap:7px;margin-top:6px;padding:8px 14px;border-radius:999px;
   background:#f3f6fb;border:1px solid #e4ebf6;color:#2a4c86;font-size:12.5px;text-decoration:none;}
@@ -498,6 +533,12 @@ body.is-full .reader-top{padding-top:0;height:48px;flex:0 0 48px;}
 .about-qr img{width:112px;height:112px;border-radius:8px;background:#fff;}
 .about-qr span{font-size:12.5px;color:var(--text);line-height:1.7;}
 .about-qr small{color:var(--faint);font-size:11.5px;}
+/* 抖音码：整块可点，点了复制主页链接 */
+.about-qr.dy{cursor:pointer;transition:background .15s,border-color .15s;}
+.about-qr.dy:hover{background:#f4f7fd;border-color:#cfdcf2;}
+.about-qr.dy:active{transform:scale(.995);}
+.about-qr.dy img{width:96px;height:96px;object-fit:cover;}
+html[data-theme="night"] .about-qr.dy:hover{background:rgba(255,255,255,.07);border-color:rgba(255,255,255,.16);}
 .about-by{margin-top:14px;font-size:11.5px;color:var(--faint);letter-spacing:.6px;}
 .about-by b{color:var(--muted);font-weight:600;}
 html[data-theme="night"] .about-link{background:rgba(255,255,255,.06);border-color:rgba(255,255,255,.1);color:#9fc0f5;}
@@ -564,6 +605,9 @@ html[data-theme="night"] .about-link{background:rgba(255,255,255,.06);border-col
 .sw-prog{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px;
   font-size:12px;color:var(--muted);background:#f6f8fb;border-radius:8px;padding:7px 10px;}
 .sw-prog .link{flex:0 0 auto;font-size:12px;}
+.sw-adv{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px;
+  padding:9px 11px;border:1px dashed var(--line);border-radius:9px;font-size:12px;color:var(--muted);}
+.sw-adv .btn{flex:0 0 auto;}
 .sw-item{display:flex;align-items:center;gap:10px;padding:9px 11px;border:1px solid var(--line);border-radius:10px;flex:0 0 auto;}
 .sw-item.cur{background:#f7f9fc;}
 .sw-ico{width:30px;height:30px;flex:0 0 30px;border-radius:8px;display:grid;place-items:center;
@@ -957,6 +1001,32 @@ html[data-layout="wide"] .page{
   padding-right:max(40px, calc(var(--corner) * .5));
 }
 
+/* 折叠屏展开后竖向握持：形态已经是平板 UI（左侧栏），但手是握在两侧窄边上，
+ * 侧栏按钮按横屏的 58px 偏小、书架按 132px 基数会挤成六七列。这里按竖握放宽。 */
+html[data-layout="wide"][data-orientation="portrait"] .rail{
+  width:84px;flex-basis:84px;
+}
+html[data-layout="wide"][data-orientation="portrait"] .rail-btn{
+  width:72px;min-height:52px;
+}
+html[data-layout="wide"][data-orientation="portrait"] .grid{
+  --shelf-base:150px;
+}
+
+/* 三折叠 / 阔折叠 / 折叠 iPhone 展开后是「宽>高」的横向大屏（data-layout=wide
+ * + data-orientation=landscape）。这已经是平板尺寸，不该再用手机横屏的紧凑热区：
+ * 侧栏按钮太窄（58px）、书架按 132px 基数会挤成一长排。横向宽屏统一放宽，
+ * 但侧栏保持窄一些（76px）给阅读区让位 —— 宽屏本身横向空间充足。 */
+html[data-layout="wide"][data-orientation="landscape"] .rail{
+  width:76px;flex-basis:76px;
+}
+html[data-layout="wide"][data-orientation="landscape"] .rail-btn{
+  width:66px;min-height:48px;
+}
+html[data-layout="wide"][data-orientation="landscape"] .grid{
+  --shelf-base:148px;
+}
+
 /* ==================================================================
  * 兜底：万一原生侧没能把形态推给页面（初始化异常、WebView 过旧、桥接失败……）
  * 触屏设备也必须按移动端呈现，绝不能退回电脑版的小控件和窗口按钮。
@@ -1005,65 +1075,99 @@ html[data-layout="landscape"] .rail-gap{flex:1 1 0;min-height:0;}
   html[data-layout="landscape"] .rail-gap{display:none;}
 }
 
-/* ==================================================================
- * 手机端网页搜书（抓取式）
- * 安卓 WebView 里没有 Electron 的 <webview>，所以手机端不嵌浏览器：
- * 抓回 HTML 本地嗅探，只呈现「这页能不能读」和可点的链接。
- * 全部带 html[data-layout] 前缀，桌面版（没有该属性）完全不受影响。
- * ================================================================== */
-html[data-layout] #view-web{overflow:hidden;}
-html[data-layout] .wa-bar{display:flex;gap:8px;align-items:center;padding:10px 14px 8px;flex:0 0 auto;}
-html[data-layout] .wa-input{
+/* 网页搜书的卡片 / 列表：书源搜索和网页搜索共用同一套外观 */
+.wa-bar{display:flex;gap:8px;align-items:center;padding:10px 14px 8px;flex:0 0 auto;}
+.wa-input{
   flex:1;min-width:0;height:42px;border-radius:11px;border:1px solid var(--line);background:#fff;
   padding:0 12px;font-size:15px;box-shadow:var(--shadow-sm);outline:none;color:var(--text);
 }
-html[data-layout] .wa-input:focus{border-color:#bcd2f6;box-shadow:0 0 0 3px rgba(43,108,224,.12);}
-html[data-layout] .wa-bar .btn{flex:0 0 auto;height:42px;padding:0 16px;border-radius:11px;font-size:14px;}
-html[data-layout] .wa-tools{display:flex;gap:8px;align-items:center;padding:0 14px 10px;flex:0 0 auto;}
+.wa-input:focus{border-color:#bcd2f6;box-shadow:0 0 0 3px rgba(43,108,224,.12);}
+.wa-bar .btn{flex:0 0 auto;height:42px;padding:0 16px;border-radius:11px;font-size:14px;}
+.wa-tools{display:flex;gap:8px;align-items:center;padding:0 14px 10px;flex:0 0 auto;}
 /* 还没搜过的时候不显示灰着的「← 返回」，省得占地方又像坏掉了 */
-html[data-layout] .wa-tools #wa-back[disabled]{display:none;}
-html[data-layout] .wa-tools #wa-back{margin-left:auto;}
-html[data-layout] .wa-engine{
+.wa-tools #wa-back[disabled]{display:none;}
+.wa-tools #wa-back{margin-left:auto;}
+.wa-engine{
   height:34px;border-radius:9px;border:1px solid var(--line);background:#fff;
   font-size:13px;padding:0 6px;color:var(--text);
 }
-html[data-layout] .wa-tools .btn{height:34px;}
-html[data-layout] .wa-tools #wa-back{margin-left:auto;}
-html[data-layout] .wa-tools #wa-back[disabled]{opacity:.4;}
-html[data-layout] .wa-list{
+.wa-tools .btn{height:34px;}
+.wa-tools #wa-back{margin-left:auto;}
+.wa-tools #wa-back[disabled]{opacity:.4;}
+.wa-list{
   flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;
   -webkit-overflow-scrolling:touch;padding:0 14px calc(20px + var(--sa-bottom));
 }
-html[data-layout] .wa-home{padding:24px 2px;color:var(--muted);font-size:13.5px;line-height:1.7;}
-html[data-layout] .wa-home-t{font-size:17px;font-weight:650;color:var(--text);margin-bottom:8px;}
-html[data-layout] .wa-home-s{margin-bottom:10px;}
-html[data-layout] .wa-home-li{margin-top:5px;color:var(--faint);font-size:12.5px;}
-html[data-layout] .wa-src{font-size:12px;color:var(--faint);padding:4px 2px 8px;word-break:break-all;}
-html[data-layout] .wa-card{
+.wa-home{padding:24px 2px;color:var(--muted);font-size:13.5px;line-height:1.7;}
+.wa-home-t{font-size:17px;font-weight:650;color:var(--text);margin-bottom:8px;}
+.wa-home-s{margin-bottom:10px;}
+.wa-home-li{margin-top:5px;color:var(--faint);font-size:12.5px;}
+.wa-src{font-size:12px;color:var(--faint);padding:4px 2px 8px;word-break:break-all;}
+.wa-card{
   background:#fff;border:1px solid var(--line);border-radius:13px;padding:14px 15px;
   box-shadow:var(--shadow-sm);margin-bottom:14px;
 }
-html[data-layout] .wa-card.ok{border-color:#cfe0fb;background:linear-gradient(180deg,#f7faff,#fff);}
-html[data-layout] .wa-card-t{font-size:15.5px;font-weight:650;color:var(--text);line-height:1.45;}
-html[data-layout] .wa-card-s{font-size:12.5px;color:var(--muted);margin-top:5px;}
-html[data-layout] .wa-card-bad .wa-card-s{color:var(--faint);}
-html[data-layout] .wa-card-a{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;}
-html[data-layout] .wa-card-a .btn{height:38px;padding:0 16px;border-radius:10px;}
-html[data-layout] .wa-label{font-size:12px;color:var(--faint);margin:2px 2px 8px;}
-html[data-layout] .wa-items{display:flex;flex-direction:column;gap:8px;}
-html[data-layout] .wa-item{
+.wa-card.ok{border-color:#cfe0fb;background:linear-gradient(180deg,#f7faff,#fff);}
+.wa-card-t{font-size:15.5px;font-weight:650;color:var(--text);line-height:1.45;}
+.wa-card-s{font-size:12.5px;color:var(--muted);margin-top:5px;}
+.wa-card-bad .wa-card-s{color:var(--faint);}
+.wa-card-a{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;}
+.wa-card-a .btn{height:38px;padding:0 16px;border-radius:10px;}
+.wa-label{font-size:12px;color:var(--faint);margin:2px 2px 8px;}
+.wa-items{display:flex;flex-direction:column;gap:8px;}
+/* [hidden] 是 UA 样式，display:flex 会把它盖掉 —— 折叠的「其他结果」必须真的收起来 */
+.wa-items[hidden]{display:none;}
+.wa-item{
   display:flex;flex-direction:column;gap:3px;width:100%;text-align:left;
   background:#fff;border:1px solid var(--line);border-radius:11px;padding:12px 13px;
   box-shadow:var(--shadow-sm);transition:.12s;
 }
-html[data-layout] .wa-item:active{background:#f2f6fd;transform:scale(.995);}
-html[data-layout] .wa-item-t{
+.wa-item:active{background:#f2f6fd;transform:scale(.995);}
+.wa-item-t{
   font-size:14.5px;font-weight:550;color:var(--text);line-height:1.45;
   display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
 }
-html[data-layout] .wa-item-u{font-size:11.5px;color:var(--faint);}
-html[data-layout] .wa-loading{display:flex;align-items:center;gap:10px;padding:28px 4px;color:var(--muted);font-size:13.5px;}
-html[data-layout] .wa-loading i{
+.wa-item-u{font-size:11.5px;color:var(--faint);}
+/* 每一条结果都带「预览 / 加入书架」：网页搜书也要能先看目录再决定 */
+.wa-item-a{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap;}
+.wa-item-a .btn{height:32px;padding:0 12px;border-radius:9px;font-size:12.5px;}
+.wa-more{
+  width:100%;height:38px;margin:2px 0 10px;border-radius:10px;border:1px dashed var(--line);
+  background:transparent;color:var(--muted);font-size:13px;
+}
+.wa-up-tip{font-size:12px;color:var(--accent);margin-top:6px;}
+/* ---------- 网页搜书的书卡片：书名在前，站点做成可点的标签（和书源搜索一致） ---------- */
+.wb-list{display:flex;flex-direction:column;gap:10px;}
+.wb-tip{font-size:11.5px;color:var(--faint);padding:0 2px 8px;}
+.wb-card{
+  background:#fff;border:1px solid var(--line);border-radius:13px;padding:12px 13px 11px;
+  box-shadow:var(--shadow-sm);
+}
+.wb-head{display:flex;gap:11px;align-items:flex-start;}
+.wb-cover{
+  width:38px;height:50px;border-radius:6px;flex:0 0 38px;
+  background:linear-gradient(150deg,#3c63a6,#6d8fc9);color:#fff;
+  display:grid;place-items:center;font-size:17px;font-weight:650;
+}
+.wb-info{flex:1;min-width:0;}
+.wb-name{
+  font-size:16px;font-weight:650;color:var(--text);line-height:1.35;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+}
+.wb-sub{font-size:12px;color:var(--faint);margin-top:3px;}
+.wb-sites{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;}
+.wb-site{
+  height:26px;padding:0 10px;border-radius:999px;border:1px solid var(--line);
+  background:#f7f9fc;color:var(--muted);font-size:12px;line-height:1;
+}
+.wb-site.on{
+  border-color:#bcd2f6;background:rgba(43,108,224,.10);color:var(--accent);font-weight:600;
+}
+.wb-act{display:flex;gap:8px;margin-top:11px;}
+.wb-act .btn{height:36px;padding:0 15px;border-radius:10px;flex:0 0 auto;}
+.wb-act .btn.done{opacity:.6;}
+.wa-loading{display:flex;align-items:center;gap:10px;padding:28px 4px;color:var(--muted);font-size:13.5px;}
+.wa-loading i{
   width:18px;height:18px;border-radius:50%;border:2px solid #dfe5ee;border-top-color:var(--accent);
   animation:spin .8s linear infinite;flex:0 0 18px;
 }
@@ -1124,3 +1228,215 @@ html[data-layout] .web-start-btns{flex-direction:column;}
 
 html[data-layout] .web-start-btns .btn{width:100%;}
 .web-note{margin:2px 0 14px;padding:10px 12px;border-radius:8px;background:#fff8e6;border:1px solid #f0dfae;color:#7a5c14;font-size:12px;line-height:1.7;}
+
+/* ==================================================================
+ * 菜单整理：侧栏「扩展」+ 搜索框模式下拉
+ * ================================================================== */
+/* 搜索框左边的「书源 / 网页」下拉：做得像一个胶囊按钮，别抢输入框的位置 */
+.searchbox .smode{
+  flex:0 0 auto;height:22px;border:none;outline:none;background:#eef2f8;border-radius:6px;
+  font-size:11.5px;color:#4a5260;padding:0 3px;margin-left:-4px;cursor:pointer;appearance:none;
+  text-align:center;font-weight:600;
+}
+.searchbox .smode:hover{background:#e4ebf6;}
+#search-engine{margin-right:2px;}
+
+/* 扩展首页：一张卡片一个功能，右边挂个状态（几个源 / 今天读了多久） */
+.ext-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:11px;padding:2px 32px 30px;}
+.ext-card{
+  display:flex;align-items:center;gap:12px;text-align:left;cursor:pointer;
+  background:#fff;border:1px solid var(--line);border-radius:13px;padding:13px 15px;
+  box-shadow:var(--shadow-sm);transition:.15s;
+}
+.ext-card:hover{border-color:#cfdcf2;box-shadow:var(--shadow-md);transform:translateY(-1px);}
+.ext-ico{
+  width:40px;height:40px;flex:0 0 40px;border-radius:11px;display:grid;place-items:center;
+  background:#eef3fb;color:var(--accent);
+}
+.ext-ico svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;}
+.ext-info{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px;}
+.ext-info b{font-size:14px;font-weight:600;color:var(--text);}
+.ext-info i{font-style:normal;font-size:12px;color:var(--faint);line-height:1.4;}
+.ext-stat{flex:0 0 auto;font-size:11.5px;color:var(--muted);background:#f4f6fa;border-radius:20px;padding:3px 9px;white-space:nowrap;}
+/* 子页左上角的「← 扩展」：插在子页自己的标题行里，跟着吸顶走 */
+.ext-back{
+  display:inline-flex;align-items:center;gap:3px;align-self:center;flex:0 0 auto;
+  height:27px;padding:0 10px 0 6px;border-radius:8px;border:1px solid var(--line);
+  background:#fff;color:#5c6472;font-size:12px;cursor:pointer;transition:.15s;
+}
+.ext-back svg{width:13px;height:13px;stroke:currentColor;fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round;}
+.ext-back:hover{background:#f2f5fa;color:var(--text);}
+#ext-body{display:flex;flex-direction:column;flex:1;min-height:0;}
+
+/* ------------- 扩展：添加扩展（导入 / 教程 / 面板） ------------- */
+/* 菜单最后一张用虚线框，跟上面几个内置功能区分开：这是「入口」不是「功能」 */
+.ext-card.addon-add{border-style:dashed;background:rgba(255,255,255,.62);box-shadow:none;}
+.ext-card.addon-add:hover{background:#fff;border-color:#c3d5f2;box-shadow:var(--shadow-md);}
+.ext-card.addon-add .ext-ico{background:#eef3fb;color:var(--accent);}
+
+.addon-drop{
+  display:flex;flex-direction:column;gap:3px;align-items:center;justify-content:center;text-align:center;
+  padding:16px;margin-bottom:10px;border:1.5px dashed #cfd8e6;border-radius:11px;
+  background:#f8fafd;cursor:pointer;transition:.15s;
+}
+.addon-drop:hover{border-color:#a9c2e8;background:#f2f7fe;}
+.addon-drop b{font-size:13px;font-weight:600;}
+.addon-drop span{font-size:11.5px;color:var(--faint);}
+
+.addon-text{
+  width:100%;height:132px;resize:vertical;padding:10px 12px;border-radius:10px;
+  border:1px solid var(--line);background:#fbfcfd;line-height:1.55;user-select:text;
+  font-family:ui-monospace,Consolas,"Courier New",monospace;font-size:13px;color:var(--text);
+}
+.addon-text:focus{outline:none;border-color:#b9cdee;background:#fff;box-shadow:0 0 0 3px rgba(43,108,224,.08);}
+.addon-acts{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px;}
+.btn.ghost{background:transparent;border-color:transparent;box-shadow:none;color:var(--muted);}
+.btn.ghost:hover{background:#f1f4f9;border-color:transparent;color:var(--text);}
+.addon-tip{margin:10px 0 0;font-size:11.5px;line-height:1.75;color:var(--faint);}
+.addon-tip code,.addon-steps code{
+  font-family:ui-monospace,Consolas,monospace;font-size:11px;background:#f2f5fa;
+  border-radius:5px;padding:1px 5px;color:#455066;
+}
+.addon-steps{margin:0 0 11px;padding-left:18px;font-size:12.5px;line-height:1.85;color:#4a5464;}
+.addon-steps li{margin-bottom:2px;}
+.addon-steps b{color:var(--text);font-weight:600;}
+.addon-code{
+  margin:0;padding:11px 13px;border-radius:10px;background:#f6f8fb;border:1px solid #eceff5;
+  font-family:ui-monospace,Consolas,"Courier New",monospace;font-size:11.5px;line-height:1.7;
+  color:#3f4a5c;overflow:auto;white-space:pre;user-select:text;
+}
+
+.addon-row{display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px dashed #f0f2f5;}
+.addon-row:last-child{border-bottom:none;}
+.addon-row-ico{
+  width:30px;height:30px;flex:0 0 30px;border-radius:9px;display:grid;place-items:center;
+  background:#eef3fb;color:var(--accent);
+}
+.addon-row-ico svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;}
+.addon-row .rl{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;}
+.addon-row .rl b{font-size:13px;font-weight:600;}
+.addon-row .rl i{font-style:normal;font-size:11.5px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+
+/* 面板本身：iframe 高度跟着窗口走，别让内容把自己撑成 0 */
+.addon-panel{padding:0 32px 24px;}
+.addon-panel iframe{
+  width:100%;height:calc(100vh - 210px);min-height:420px;display:block;
+  border:1px solid var(--line);border-radius:13px;background:#fff;box-shadow:var(--shadow-sm);
+}
+/* 站点入口不塞 iframe：多数站点会拒绝被嵌，给张卡直接跳浏览器更靠谱 */
+.addon-link{
+  margin:6px auto;max-width:620px;padding:28px;border-radius:14px;background:#fff;border:1px solid var(--line);
+  box-shadow:var(--shadow-sm);display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center;
+}
+.addon-link .ext-ico{width:52px;height:52px;flex:0 0 52px;border-radius:15px;}
+.addon-link .ext-ico svg{width:26px;height:26px;}
+.addon-link b{font-size:15px;}
+.addon-link i{font-style:normal;font-size:11.5px;color:var(--faint);word-break:break-all;}
+.addon-link .btn{margin-top:6px;}
+html[data-layout="portrait"] .addon-panel{padding:0 14px 18px;}
+html[data-layout="portrait"] .addon-panel iframe{height:calc(100vh - 250px);min-height:380px;}
+html[data-layout="portrait"] .addon-link{margin:6px 14px;padding:22px 18px;}
+/* 面板页的标题行：竖屏下「管理」要跟返回键同一行，说明另起一行，
+   否则 head-tools 的 width:100% 会把它单独顶成一行，白占一层高度 */
+html[data-layout="portrait"] .page-head.addon-head{gap:6px 8px;}
+html[data-layout="portrait"] .page-head.addon-head .head-tools{
+  order:2;width:auto;flex:0 0 auto;margin-left:auto;
+}
+html[data-layout="portrait"] .page-head.addon-head .sub{flex:1 1 100%;order:9;}
+
+/* 设置也走两级：一级是一屏模块卡片（直接复用扩展卡片的样式），
+   二级只留当前模块的卡片，所以只剩一栏、宽度收一点，别让一行字拉太宽 */
+/* 设置一级菜单：卡片比扩展页宽一点，一个卡片要放下「名字 + 说明 + 状态 + 箭头」 */
+.set-menu{grid-template-columns:repeat(auto-fill,minmax(320px,1fr));max-width:1140px;}
+.set-menu .set-chev{
+  width:14px;height:14px;flex:0 0 auto;margin-left:2px;
+  stroke:#c4cad4;fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round;transition:.15s;
+}
+.set-menu .ext-card:hover .set-chev{stroke:var(--accent);}
+/* 状态挂在右边，副标题只给一行，别把卡片撑成两行文字 */
+.set-menu .ext-info i{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+/* 窄屏放不下「名字 + 说明 + 状态 + 箭头」四样：先舍状态，说明留完整 */
+@media (max-width:560px){
+  .set-menu .ext-stat{display:none;}
+  .set-menu .ext-info i{white-space:normal;}
+}
+.set-wrap.one{grid-template-columns:1fr;max-width:900px;width:100%;margin:0 auto;}
+/* grid 子项默认 min-width:auto：里面有一段 white-space:pre 的代码块时，
+   整列会被撑到比窗口还宽，右侧文字就被 .view 的 overflow:hidden 裁掉。
+   卡片允许收缩，代码块自己出横向滚动条。 */
+.set-wrap.one > .card{min-width:0;}
+.addon-code{max-width:100%;}
+#view-settings .card[hidden]{display:none;}
+
+/* 搜索页里的网页结果：不要再套一层滚动容器和内边距（外层 .list 已经有了） */
+#search-results .wa-tools{padding:0 0 7px;}
+#search-results .wa-list{flex:0 0 auto;overflow:visible;min-height:0;padding:0 0 6px;}
+#search-results .wa-hint-s,
+.wa-hint-s{font-size:11.5px;color:var(--faint);}
+#search-results .wa-card:last-child{margin-bottom:0;}
+
+/* ==================================================================
+ * 阅读器：目录面板的「目录 / 书签」双页签
+ * ================================================================== */
+.toc-tabs{display:flex;gap:4px;padding:10px 12px 2px;flex:0 0 auto;}
+.toc-tabs button{
+  flex:1;height:32px;border-radius:9px;border:none;background:transparent;cursor:pointer;
+  font-size:13px;color:var(--r-dim);transition:.15s;
+}
+.toc-tabs button:hover{background:rgba(0,0,0,.045);}
+.toc-tabs button.on{background:rgba(43,108,224,.12);color:var(--accent);font-weight:600;}
+.toc-tabs .tab-n{font-size:11px;opacity:.8;margin-left:1px;}
+
+.bm-item{padding:10px 11px;border-radius:9px;cursor:pointer;transition:.12s;}
+.bm-item:hover{background:rgba(0,0,0,.045);}
+.bm-t{font-size:13px;font-family:var(--serif);font-weight:600;color:var(--r-text);line-height:1.4;}
+.bm-s{
+  font-size:12px;color:var(--r-dim);margin-top:4px;line-height:1.55;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+}
+.bm-m{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;font-size:11px;color:var(--r-dim);}
+.bm-del{
+  border:none;background:none;cursor:pointer;color:var(--r-dim);font-size:11px;
+  padding:2px 6px;border-radius:6px;transition:.15s;
+}
+.bm-del:hover{background:rgba(217,74,74,.14);color:#d94a4a;}
+.bm-empty{padding:28px 14px;font-size:12.5px;line-height:2;color:var(--r-dim);text-align:center;}
+
+/* 竖屏：扩展卡片一行一个，别挤成两列小方块 */
+html[data-layout="portrait"] .ext-grid{grid-template-columns:1fr;padding:2px 14px 24px;gap:9px;}
+html[data-layout="portrait"] .ext-card{padding:12px 13px;}
+html[data-layout="portrait"] .ext-stat{font-size:11px;}
+/* 设置二级页在手机上也别留 32px 大边，跟着卡片走 */
+html[data-layout="portrait"] .set-wrap.one{padding:2px 14px 24px;}
+html[data-layout="portrait"] .set-menu .ext-stat{font-size:10.5px;padding:2px 7px;}
+html[data-layout="portrait"] .set-menu .ext-ico{width:36px;height:36px;flex:0 0 36px;border-radius:10px;}
+html[data-layout="portrait"] .searchbox .smode{height:26px;font-size:12px;}
+
+/* ==================================================================
+ * 阅读展示宽度：舒适（默认居中窄栏）/ 宽幅 / 铺满
+ * 放在文件末尾：移动端 html[data-layout] 对 .page 有同优先级规则，
+ * 这里的选择器必须写在后面（展开态还带 data-sw，故再加一条高优先级）。
+ * JS 分页器读的是 computed padding，改边距后翻页会自动按新宽度重排。
+ * ================================================================== */
+/* 宽幅：仍居中，但一行上限放宽到约 1180px；翻页模式本来就铺满，只放宽行宽 */
+.reader:not(.mode-paged)[data-width="wide"] .page{max-width:min(1180px, 100%);margin-left:auto;margin-right:auto;}
+html[data-layout][data-sw] .reader:not(.mode-paged)[data-width="wide"] .page{max-width:min(1180px, 100%);}
+.reader.mode-paged[data-width="wide"] .page{
+  padding-inline:max(26px, calc((100% - var(--page-max, 1444px)) / 2));
+}
+/* 铺满：正文占满阅读区，只留最小安全边距（折叠屏圆角/手势区仍让开） */
+.reader[data-width="fill"] .page{
+  max-width:none;width:100%;margin-left:0;margin-right:0;
+  padding-left:max(24px, var(--sa-left, 0px), calc(var(--corner-bl, 0px) * .5));
+  padding-right:max(24px, var(--sa-right, 0px), calc(var(--corner-br, 0px) * .5));
+}
+html[data-layout][data-sw] .reader[data-width="fill"] .page,
+html[data-layout][data-orientation] .reader[data-width="fill"] .page{
+  max-width:none;width:100%;
+  padding-left:max(24px, var(--sa-left, 0px), calc(var(--corner-bl, 0px) * .5));
+  padding-right:max(24px, var(--sa-right, 0px), calc(var(--corner-br, 0px) * .5));
+}
+/* 底栏跟着正文走：铺满时不再收在 940px 里 */
+.reader[data-width="fill"] .rb-row{max-width:none;}
+/* 手机上顶栏按钮本来就挤，宽度入口放进「Aa 排版」面板，不占顶栏 */
+html[data-layout="portrait"] #r-width{display:none;}

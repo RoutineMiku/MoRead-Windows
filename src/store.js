@@ -33,6 +33,9 @@ function defaults() {
       fontFamily: 'serif',
       theme: 'paper',
       pageMode: 'scroll',
+      /* 展示宽度：comfort=居中窄栏（原有行为）/ wide=宽幅居中 / fill=左右铺满。
+         与 pageMode（滚动/翻页）正交，两种排版都读这个字段。 */
+      widthMode: 'comfort',
       /* 段距独立成 em 值：以前由行距推导（行距 2.0 时段距跟着 1.05em），
          行距一调段距就跟着跳，用户没法单独把段落压紧 */
       paraGapEm: 0.5,

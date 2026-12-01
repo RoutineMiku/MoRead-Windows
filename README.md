@@ -7,12 +7,12 @@
 > 存档格式与原版「阅读」双向兼容，可以直接导入原版「阅读」导出的 zip 备份。
 > 同一套 `ui/` 跑在七个地方：Windows / Linux / macOS / Android / 浏览器 / 鸿蒙 / iOS。
 
-**下载**（全平台产物都在 [Releases · v0.6.15](https://github.com/RoutineMiku/MoRead-Windows/releases/tag/v0.6.15)，各平台同一套 `ui/`）：
+**下载**（最新是 [Releases · v0.6.16](https://github.com/RoutineMiku/MoRead-Windows/releases/tag/v0.6.16)；Windows x64 / Linux x64 / Linux arm64 / macOS Intel / macOS Apple Silicon / 鸿蒙 NEXT (5.0) / iOS 15+ 仍是旧版本（本期没有重出），链接指向旧标签，能用但功能落后）：
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
 | Windows x64 | [`MoRead-windows-0.6.15.zip`](https://github.com/RoutineMiku/MoRead-Windows/releases/download/v0.6.15/MoRead-windows-0.6.15.zip) | 解压后双击 `墨读.exe`，免安装、不写注册表，数据跟着程序走 |
-| Android 7+ | [`MoRead-android-0.6.15.apk`](https://github.com/RoutineMiku/MoRead-Windows/releases/download/v0.6.15/MoRead-android-0.6.15.apk) | 直接安装，WebView 内置 Node 兼容层（versionCode 615） |
+| Android 7+ | [`MoRead-android-0.6.16.apk`](https://github.com/RoutineMiku/MoRead-Windows/releases/download/v0.6.16/MoRead-android-0.6.16.apk) | 直接安装，WebView 内置 Node 兼容层（versionCode 616） |
 | Linux x64 | [`MoRead-linux-x64-0.6.15.tar.gz`](https://github.com/RoutineMiku/MoRead-Windows/releases/download/v0.6.15/MoRead-linux-x64-0.6.15.tar.gz) | 解压 → `./moread` 运行；`./install.sh` 装进应用菜单 |
 | Linux arm64 | [`MoRead-linux-arm64-0.6.15.tar.gz`](https://github.com/RoutineMiku/MoRead-Windows/releases/download/v0.6.15/MoRead-linux-arm64-0.6.15.tar.gz) | 同上，树莓派 / ARM 小主机 |
 | macOS Intel | [`MoRead-mac-x64-0.6.15.zip`](https://github.com/RoutineMiku/MoRead-Windows/releases/download/v0.6.15/MoRead-mac-x64-0.6.15.zip) | 未签名：首次右键 → 打开，或 `xattr -dr com.apple.quarantine MoRead.app` |
@@ -191,8 +191,10 @@ DATA_DIR=./data STATIC_DIR=./dist-web PORT=8080 node server/gateway.js
 
 ### 阅读
 - **两种阅读模式**，设置里一键切换：
-  - **滚动**：正文 730px 窄栏居中，鼠标滚轮连续下滑，适合大屏长段落；**滚近章节末尾会自动把下一章接在后面接着滚**，不用翻章、进度和标题跟着所在章节走，加载失败会在文末给「重试」
+  - **滚动**：正文默认 730px 窄栏居中，鼠标滚轮连续下滑，适合大屏长段落；**滚近章节末尾会自动把下一章接在后面接着滚**，不用翻章、进度和标题跟着所在章节走，加载失败会在文末给「重试」
   - **翻页**：正文按真实书页铺满整屏（左右留白按字号自适应，一行约 58 字上限），点一下翻一页，显示「第 x/y 页」
+- **展示宽度三档**，滚动与翻页都生效：**舒适**（730px 居中窄栏，原样）/ **宽幅**（约 1180px 居中，一行可到 76 字）/ **铺满**（左右只留 24px 安全边距，底栏一起放宽；折叠屏的圆角和手势区仍会让开）。
+  入口有三个，改的是同一份设置：设置 › 阅读 › 展示宽度、阅读器 `Aa` 排版面板、阅读器右上角 `↔` 按钮（点一下轮换一档，非舒适时会高亮）
 - 分页是**按可视高度真实切页**：先量出书页能装多少像素，再逐段排版；超长段落会用 Range 在行边界处截断、跨页续排（不会丢字，也不会整段换页留出大片空白）
 - 每页顶部对齐、**段落按剩余高度竖向摊开**，页底不留大片空白（手机上按段落边界分页本来会剩小半段，实测 120~160px）
 - 页眉首页带书名 + 章节名，翻页后只留一行轻页眉；章末自动进下一章，末章末页提示「已经是最后一章」
@@ -205,7 +207,7 @@ DATA_DIR=./data STATIC_DIR=./dist-web PORT=8080 node server/gateway.js
   - 页签上带条数；添加后在面板里能逐条删除
 - 翻页模式下：点正文**左/右两侧**翻页（热区宽度为屏宽 22%，56~130px 自适应），鼠标滚轮、触屏左右轻扫、空格/方向键/PageUp/PageDn 同样可用；底栏按钮文案自动变成「上一页 / 下一页」，不会误以为一下跳一章
 - **朗读（TTS）**：Windows 系统语音，可选音色（Huihui / Kangkang / Yaoyao 等）、语速、音调、试听；逐段高亮、读完自动下一章
-- **全屏**：右上角按钮或 `F11` / `F`；退出全屏再按一次，或 `Esc`
+- **全屏**：右上角按钮或 `F11` / `F`；退出全屏再按一次，或 `Esc`；关书时**只退出全屏**，不会把手动缩放过的小窗口顶成整屏（曾经把函数当布尔量用，每次关书都 toggle 一次全屏）
 - 左上角「书架」返回：从搜索/书签/历史任意视图进阅读器，返回都会回到书架
 - **换源**：按书名并发搜索，优先「这本书的备份原源 → 书架在用的源 → 优质源」，同组内按备份里的书源顺序排列；书源上千时自动把上限提到 48（设置里可选 24/48/96）。关键词可以直接改——备份里的书名常被拼上角色名，用全名很多站搜不到。切换后按章节标题匹配原进度；每个源 8 秒超时，不被卡死的源拖住
 - 退出阅读器再打开另一本书会**彻底复位**：正文、标题、目录、滚动位置和在途请求全部作废，不会残留上一本的内容

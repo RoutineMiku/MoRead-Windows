@@ -295,6 +295,7 @@
     S.searchMode = (S.state.settings && S.state.settings.searchMode) === 'web' ? 'web' : 'src';
     try { migrateTypo(); } catch (e) { console.error('排版迁移失败：', e); }
     applySettings();
+    applyReaderStyle();   // 把存档里的字号/展示宽度同步到阅读器变量与快捷按钮
     // 同样逐个隔离：绑定阶段任何一步挂掉都只丢它自己，不影响导航和其它功能
     try { bindChrome(); } catch (e) { console.error('bindChrome 失败：', e); }
     try { bindNav(); } catch (e) { console.error('bindNav 失败：', e); }
@@ -3109,6 +3110,7 @@ addEventListener('message', e => {
   function renderSettings() {
     const v = $('#view-settings');
     const s = S.state.settings;
+    const wm = widthMode(s);
     v.innerHTML = `<div class="page-head"><h1>设置</h1><span class="sub">改动即时生效</span></div>
       <div class="set-wrap">
         <div class="card" data-sec="read">
@@ -3125,6 +3127,9 @@ addEventListener('message', e => {
           <div class="row"><div class="rl">翻页方式</div>
             <div class="seg" id="s-mode"><button data-v="scroll" class="${s.pageMode === 'scroll' ? 'on' : ''}">滚动</button>
             <button data-v="paged" class="${s.pageMode === 'paged' ? 'on' : ''}">翻页</button></div></div>
+          <div class="row"><div class="rl">展示宽度<small>舒适居中 / 宽幅 / 左右铺满，滚动与翻页都生效</small></div>
+            <div class="seg" id="s-width">${WIDTH_MODES.map(k =>
+              `<button data-v="${k}" class="${wm === k ? 'on' : ''}">${WIDTH_LABELS[k]}</button>`).join('')}</div></div>
           <div class="row"><div class="rl">阅读时自动预取下一章<small>翻到章尾直接接上，弱网时少等一会儿</small></div>
             <div class="switch ${s.autoCacheNext ? 'on' : ''}" data-set="autoCacheNext"><i></i></div></div>
         </div>
@@ -3307,6 +3312,12 @@ addEventListener('message', e => {
     $$('#s-mode button').forEach(b => b.onclick = () => {
       $$('#s-mode button').forEach(x => x.classList.remove('on'));
       b.classList.add('on'); s.pageMode = b.dataset.v; save();
+      if (R.book) renderChapter();
+    });
+    $$('#s-width button').forEach(b => b.onclick = () => {
+      $$('#s-width button').forEach(x => x.classList.remove('on'));
+      b.classList.add('on'); s.widthMode = b.dataset.v;
+      applyReaderStyle(); save();
       if (R.book) renderChapter();
     });
     $$('#s-conc button').forEach(b => b.onclick = () => {
@@ -3773,9 +3784,19 @@ addEventListener('message', e => {
     tocTab: 'toc'
   };
 
+  /* 展示宽度只认三档，老存档没有 widthMode 时按原来的「舒适」居中窄栏处理 */
+  const WIDTH_MODES = ['comfort', 'wide', 'fill'];
+  const WIDTH_LABELS = { comfort: '舒适', wide: '宽幅', fill: '铺满' };
+  function widthMode(s) {
+    return WIDTH_MODES.indexOf(s && s.widthMode) >= 0 ? s.widthMode : 'comfort';
+  }
+
   function applySettings() {
     const s = S.state.settings;
     $('#reader').dataset.theme = s.theme;
+    /* 进书时只调了 applySettings，宽度状态必须在这里也落一次，
+       否则新开的书会沿用上一次的 data-width */
+    $('#reader').dataset.width = widthMode(s);
     $$('#r-swatches .sw').forEach(el => el.classList.toggle('on', el.dataset.t === s.theme));
     $('#r-fs-num').textContent = s.fontSize;
     applyShelfPrefs();
@@ -3792,13 +3813,21 @@ addEventListener('message', e => {
     const s = S.state.settings;
     const page = $('#r-page');
     if (!page) return;
+    const wm = widthMode(s);
     page.style.setProperty('--r-fs', s.fontSize + 'px');
     page.style.setProperty('--r-lh', s.lineHeight);
     page.style.setProperty('--para-gap', paraGapEm(s) + 'em');
-    /* 分页模式一行最多约 58 字：字号变大时书页跟着变宽，超宽屏也不会拉成一条长行 */
-    page.style.setProperty('--page-max', Math.round(s.fontSize * 58) + 'px');
+    /* 分页模式一行字数跟着展示宽度走：舒适 58 字（原样）、宽幅 76 字；
+       「铺满」由 CSS 直接取消上限，不靠这里的大数值兜着。 */
+    page.style.setProperty('--page-max', Math.round(s.fontSize * (wm === 'wide' ? 76 : 58)) + 'px');
     page.classList.toggle('nofamily', s.fontFamily !== 'serif');
     $('#reader').classList.toggle('mode-paged', s.pageMode === 'paged');
+    $('#reader').dataset.width = wm;
+    const wb = $('#r-width');
+    if (wb) {
+      wb.classList.toggle('on', wm !== 'comfort');
+      wb.title = `展示宽度：${WIDTH_LABELS[wm]}（点击切换）`;
+    }
     $('#r-fs-num').textContent = s.fontSize;
     /* 分页时底栏翻的是页，不是章 —— 文案跟着模式走，免得以为一下跳一章 */
     const prev = $('#r-prev'), next = $('#r-next');
@@ -3890,7 +3919,8 @@ addEventListener('message', e => {
     }
     resetReader();
     $('#reader').classList.remove('open', 'bars-off');
-    if (mo.win.isFull) mo.win.fullscreen();
+    /* 只在真的处于全屏时退出；普通窗口（包括手动缩放过的）保持原尺寸回书架 */
+    if (fullscreenState) toggleFullscreen();
     save(true);
     /* 无论从哪个视图（搜索/书签/历史）进的阅读器，返回都回到书架 */
     if (S.view !== 'shelf') setView('shelf'); else renderShelf();
@@ -5107,6 +5137,10 @@ addEventListener('message', e => {
         <div class="ts-row"><span class="ts-k">翻页</span>
           <div class="seg" id="ts-mode"><button data-v="scroll" class="${s.pageMode === 'scroll' ? 'on' : ''}">滚动</button><button data-v="paged" class="${s.pageMode === 'paged' ? 'on' : ''}">翻页</button></div>
           <span class="ts-v"></span></div>
+        <div class="ts-row"><span class="ts-k">宽度</span>
+          <div class="seg" id="ts-width">${WIDTH_MODES.map(k =>
+            `<button data-v="${k}" class="${widthMode(s) === k ? 'on' : ''}">${WIDTH_LABELS[k]}</button>`).join('')}</div>
+          <span class="ts-v"></span></div>
         <div class="ts-row"><span class="ts-k">主题</span>
           <div class="swatches" id="ts-theme">
             <button class="sw ${s.theme === 'paper' ? 'on' : ''}" data-t="paper" style="background:#fbfaf7" title="纸白"></button>
@@ -5151,13 +5185,17 @@ addEventListener('message', e => {
       $$('#ts-mode button').forEach(x => x.classList.remove('on'));
       b.classList.add('on'); s.pageMode = b.dataset.v; R.page = 0; relayout(); save();
     });
+    $$('#ts-width button').forEach(b => b.onclick = () => {
+      $$('#ts-width button').forEach(x => x.classList.remove('on'));
+      b.classList.add('on'); s.widthMode = b.dataset.v; relayout(); save();
+    });
     $$('#ts-theme .sw').forEach(el => el.onclick = () => {
       $$('#ts-theme .sw').forEach(x => x.classList.remove('on'));
       el.classList.add('on'); setTheme(el.dataset.t); save();
     });
     $('#ts-reset').onclick = () => {
       s.fontSize = 19; s.lineHeight = 1.7; s.paraGapEm = 0.5; s.paraGap = true;
-      s.fontFamily = 'serif'; s.typoV = 1;
+      s.fontFamily = 'serif'; s.widthMode = 'comfort'; s.typoV = 1;
       applyReaderStyle(); if (R.book && R.paras.length) renderChapter(); save();
       closeModal(); toast('已恢复推荐排版');
     };
@@ -5580,11 +5618,17 @@ addEventListener('message', e => {
 
   /* ---------------- 绑定阅读器 ---------------- */
   /* ---------------- 全屏 ---------------- */
+  /* 真实全屏态的本地镜像。mo.win.isFull 在三端都是函数（Electron 还是异步 IPC），
+     以前 closeReader 里写成 `if (mo.win.isFull)`——函数的布尔值恒为 true，
+     于是每次关书都会 toggle 一次全屏：普通窗口被缩放后关书突然铺满整屏。
+     这里只认 onState / isFull() 回报的真实状态，退出时才有必要 toggle。 */
+  let fullscreenState = false;
   async function toggleFullscreen() {
     const on = await mo.win.fullscreen();
     syncFullscreen(!!on);
   }
   function syncFullscreen(on) {
+    fullscreenState = !!on;
     document.body.classList.toggle('is-full', !!on);
     const btn = $('#r-full');
     if (btn) {
@@ -5598,6 +5642,16 @@ addEventListener('message', e => {
     $('#r-back').onclick = closeReader;
     $('#r-close').onclick = closeReader;
     $('#r-full').onclick = toggleFullscreen;
+    /* 顶栏一键轮换展示宽度：舒适 → 宽幅 → 铺满，设置页/排版面板是同一份状态 */
+    if ($('#r-width')) $('#r-width').onclick = () => {
+      const s = S.state.settings;
+      const next = WIDTH_MODES[(WIDTH_MODES.indexOf(widthMode(s)) + 1) % WIDTH_MODES.length];
+      s.widthMode = next;
+      applyReaderStyle();
+      if (R.book && R.paras.length) renderChapter();
+      save();
+      toast('展示宽度：' + WIDTH_LABELS[next]);
+    };
     if (mo.win.onState) mo.win.onState(s => { if (s && typeof s.fullscreen === 'boolean') syncFullscreen(s.fullscreen); });
     // 包一层 Promise.resolve：就算哪天 isFull 返回的不是 Promise，也只丢一个全屏状态，
     // 不会在模块顶层抛异常把后面所有绑定（含 bindAndroid / boot）全部带走

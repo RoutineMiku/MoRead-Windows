@@ -26,12 +26,55 @@
   };
   const layoutMode = () => document.documentElement.getAttribute('data-layout') || '';
 
+  /* ---------------- 网络：带短缓存的 GET ----------------
+   * 网页书「预览 → 试读 → 加入书架」会把同一页反复抓三遍，每遍都是几百毫秒的往返；
+   * 换章来回翻也是。这里按地址缓存 90 秒（只缓存成功的 GET，24MB 上限，LRU 淘汰），
+   * 同一页只走一次网络。binary / POST 一律不缓存。 */
+  const NET_CACHE = { map: new Map(), bytes: 0, ttl: 90 * 1000, max: 24 * 1024 * 1024 };
+  function netGet(opts) {
+    const o = opts || {};
+    const cacheable = !o.binary && !o.method && !o.noCache && /^https?:/i.test(o.url || '');
+    if (!cacheable) return mo.net(o);
+    const key = o.url;
+    const hit = NET_CACHE.map.get(key);
+    if (hit && Date.now() - hit.at < NET_CACHE.ttl) {
+      NET_CACHE.map.delete(key);
+      NET_CACHE.map.set(key, hit);
+      return Promise.resolve(Object.assign({}, hit.res, { cached: true }));
+    }
+    return mo.net(o).then(res => {
+      if (res && res.ok !== false && typeof res.text === 'string') {
+        const size = (res.text.length + 64) * 2;
+        if (size < 4 * 1024 * 1024) {
+          if (NET_CACHE.map.has(key)) {
+            const old = NET_CACHE.map.get(key);
+            NET_CACHE.bytes -= (old.res.text.length + 64) * 2;
+            NET_CACHE.map.delete(key);
+          }
+          NET_CACHE.map.set(key, { at: Date.now(), res });
+          NET_CACHE.bytes += size;
+          while (NET_CACHE.bytes > NET_CACHE.max && NET_CACHE.map.size > 1) {
+            const k = NET_CACHE.map.keys().next().value;
+            const v = NET_CACHE.map.get(k);
+            NET_CACHE.map.delete(k);
+            NET_CACHE.bytes -= (v.res.text.length + 64) * 2;
+          }
+        }
+      }
+      return res;
+    });
+  }
+  const netClear = () => { NET_CACHE.map.clear(); NET_CACHE.bytes = 0; };
+
   const S = {
     state: null,
     view: 'shelf',
     filter: 'all',
     group: 'all',
     info: null,
+    ext: null,          /* 扩展页里当前打开的子页：sources / history / stats / null（菜单） */
+    set: null,          /* 设置页里当前打开的模块：read / tts / shelf / search / data / dav / system / about / null（菜单） */
+    searchMode: 'src',  /* 搜索方式：src=书源，web=网页搜书 */
     srcQ: '',
     srcG: 'all',
     srcE: 'all',
@@ -100,7 +143,7 @@
         const idx = targets[cursor++];
         const url = out[idx].slice(REMOTE_IMG.length);
         try {
-          const r = await mo.net({ url, binary: true, headers: (src && src.headers) || undefined, timeout: 15000 });
+          const r = await netGet({ url, binary: true, headers: (src && src.headers) || undefined, timeout: 15000 });
           if (!r || !r.ok || !r.b64) throw new Error((r && r.error) || 'no data');
           const mime = /^image\//.test(r.mime || '') ? r.mime : 'image/jpeg';
           out[idx] = `data:${mime};base64,${r.b64}`;
@@ -109,7 +152,8 @@
         }
       }
     };
-    await Promise.all(Array.from({ length: Math.min(4, max) }, worker));
+    /* 漫画一话几十张图：并发 6 比 4 快三成，再高容易被图片站限流 */
+    await Promise.all(Array.from({ length: Math.min(6, max) }, worker));
     return out.filter(p => p !== '');
   }
   const uid = p => (p || 'X') + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -166,6 +210,29 @@
     t.classList.add('on');
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => t.classList.remove('on'), ms || 2400);
+  }
+
+  /* 复制到剪贴板：file:// 下的 Electron / 老 WebView 没有 navigator.clipboard，
+     退回「选中 + execCommand」这条老路，两条都失败就返回 false 让调用方改提示。 */
+  async function copyText(text) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch (e) { /* 继续走兜底 */ }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', 'readonly');
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, ta.value.length);
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return !!ok;
+    } catch (e) { return false; }
   }
 
   function openModal(html, wide) {
@@ -225,8 +292,10 @@
   async function boot() {
     S.info = await mo.info();
     S.state = await mo.state.get();
+    S.searchMode = (S.state.settings && S.state.settings.searchMode) === 'web' ? 'web' : 'src';
     try { migrateTypo(); } catch (e) { console.error('排版迁移失败：', e); }
     applySettings();
+    applyReaderStyle();   // 把存档里的字号/展示宽度同步到阅读器变量与快捷按钮
     // 同样逐个隔离：绑定阶段任何一步挂掉都只丢它自己，不影响导航和其它功能
     try { bindChrome(); } catch (e) { console.error('bindChrome 失败：', e); }
     try { bindNav(); } catch (e) { console.error('bindNav 失败：', e); }
@@ -236,7 +305,7 @@
     try {
       const dh = $('.drop-hint');
       if (dh && isAndroidApp()) {
-        dh.innerHTML = '点右上角 <b>导入</b> 选择 txt / epub 文件；在线书在「书源」里搜索后加入书架';
+        dh.innerHTML = '点右上角 <b>导入</b> 选择 txt / epub 文件；在线书用右上角的搜索按钮搜到后加进书架';
       }
     } catch (e) { /* 文案改不了不影响功能 */ }
 
@@ -310,12 +379,18 @@
       if (e.target.closest('button')) return;
       mo.win.maximize();
     });
-    $('#btn-search').onclick = () => { setView('search'); setTimeout(() => $('#search-input')?.focus(), 60); };
-    $('#btn-import').onclick = importBooks;
-    $('#btn-import2').onclick = importBooks;
+    on('#btn-search', () => { setView('search'); setTimeout(() => $('#search-input')?.focus(), 60); });
+    on('#btn-import', importBooks);
+    on('#btn-import2', importBooks);
 
+    /* 书架搜索框：左边下拉选「书源 / 网页」，回车按当前方式搜 */
+    const qm = $('#quick-mode');
+    if (qm) {
+      qm.value = S.searchMode;
+      qm.onchange = () => setSearchMode(qm.value);
+    }
     const q = $('#quick-search');
-    q.addEventListener('keydown', e => {
+    if (q) q.addEventListener('keydown', e => {
       if (e.key !== 'Enter') return;
       const kw = q.value.trim();
       if (!kw) return;
@@ -341,19 +416,464 @@
     $$('.rail-btn').forEach(b => b.addEventListener('click', () => setView(b.dataset.view)));
   }
 
+  /* ---------------- 扩展 ----------------
+   * 书源 / 阅读历史 / 阅读统计原来各占一个侧栏入口，加上书架、网页、书签、设置
+   * 一共七个，手机上挤成一排小图标。现在它们统一收进「扩展」，侧栏只留
+   * 书架 / 扩展 / 设置三个大按钮；以后再加功能（比如词典、同步）也往这里挂，
+   * 不用再动侧栏。 */
+  const EXT = [
+    {
+      k: 'sources', name: '书源', desc: '导入、编辑、检测 Legado 书源',
+      icon: '<circle cx="12" cy="12" r="8.2"/><path d="M3.8 12h16.4M12 3.8c2.2 2.3 3.3 5.1 3.3 8.2S14.2 17.9 12 20.2c-2.2-2.3-3.3-5.1-3.3-8.2S9.8 6.1 12 3.8z"/>',
+      stat: () => {
+        const n = S.state.sources.length, on = S.state.sources.filter(s => s.enabled).length;
+        return n ? `${n} 个 · ${on} 个启用` : '还没有书源';
+      }
+    },
+    {
+      k: 'history', name: '阅读历史', desc: '按天回看读到哪一章',
+      icon: '<circle cx="12" cy="12" r="8.2"/><path d="M12 7.5V12l3 1.8"/>',
+      stat: () => S.state.history.length ? `${S.state.history.length} 条记录` : '暂无记录'
+    },
+    {
+      k: 'stats', name: '阅读统计', desc: '每天读了多久、多少字',
+      icon: '<path d="M5 19V9M12 19V5M19 19v-6"/>',
+      stat: () => {
+        const s = (S.state.stats || {})[dayKey()] || { sec: 0 };
+        return s.sec ? `今天 ${fmtDur(s.sec)}` : '今天还没读';
+      }
+    }
+  ];
+  const EXT_NAME = { sources: '书源', history: '阅读历史', stats: '阅读统计', addon: '添加扩展' };
+
+  /* ---------------- 用户导入的扩展 ----------------
+   * 开发者写一个 HTML 面板（或给一个站点地址），包成 JSON 导进来，扩展菜单就多
+   * 一张卡；点开就是面板。面板跑在 sandbox iframe 里，跟宿主只通过 postMessage
+   * 说话（教程与接口清单见「添加扩展」子页）：
+   *   parent.postMessage({ moread:'toast',  text:'导入成功' }, '*')
+   *   parent.postMessage({ moread:'context' }, '*')          → 宿主回 context
+   *   parent.postMessage({ moread:'search', q:'书名' }, '*')
+   *   parent.postMessage({ moread:'openBook', id:'…', chapter:0 }, '*')
+   * 存 data.json 的 addons 数组，跟着备份/换设备一起走。 */
+  const ADDON_ICONS = {
+    puzzle: '<path d="M10 4.6a2 2 0 1 1 4 0V6h2.4A1.6 1.6 0 0 1 18 7.6V10h1.4a2 2 0 1 1 0 4H18v2.4A1.6 1.6 0 0 1 16.4 18H14v-1.4a2 2 0 1 0-4 0V18H7.6A1.6 1.6 0 0 1 6 16.4V14H4.6a2 2 0 1 1 0-4H6V7.6A1.6 1.6 0 0 1 7.6 6H10z"/>',
+    plus: '<path d="M12 5.2v13.6M5.2 12h13.6"/>',
+    timer: '<circle cx="12" cy="13.2" r="6.8"/><path d="M12 9.8v3.6l2.2 1.4M9.4 3.6h5.2"/>',
+    star: '<path d="M12 4.4l2.4 4.9 5.4.8-3.9 3.8.9 5.4L12 16.8l-4.8 2.5.9-5.4L4.2 10.1l5.4-.8z"/>',
+    cloud: '<path d="M7.2 18h9.3a3.5 3.5 0 0 0 .3-7 5 5 0 0 0-9.6-1.2A3.9 3.9 0 0 0 7.2 18z"/>',
+    note: '<path d="M6 3.8h9l3 3v13.4H6z"/><path d="M9 8.6h6M9 12h6M9 15.4h4"/>',
+    code: '<path d="M9 8.2l-3.4 3.8L9 15.8M15 8.2l3.4 3.8L15 15.8"/>',
+    book: '<path d="M4.2 5.6A1.6 1.6 0 0 1 5.8 4H10v16H5.8a1.6 1.6 0 0 1-1.6-1.6z"/><path d="M10 4h4.2a1.6 1.6 0 0 1 1.6 1.6v12.8a1.6 1.6 0 0 1-1.6 1.6H10"/>'
+  };
+  const addonIcon = k => ADDON_ICONS[k] || ADDON_ICONS.puzzle;
+  const addonList = () => (S.state && Array.isArray(S.state.addons)) ? S.state.addons : [];
+
+  function addonSlug(name) {
+    const s = String(name || '').toLowerCase()
+      .replace(/[^\w\u4e00-\u9fa5-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24);
+    return (s || 'ext') + '-' + Date.now().toString(36).slice(-4);
+  }
+
+  /** 把粘贴/文件读到的文本解析成扩展对象；格式不对就抛错误给用户看 */
+  function parseAddon(raw, filename) {
+    const txt = String(raw || '').trim();
+    if (!txt) throw new Error('内容是空的');
+    let o;
+    if (txt[0] === '{') {
+      try { o = JSON.parse(txt); } catch (e) { throw new Error('JSON 格式不对：' + (e.message || e)); }
+    } else if (txt[0] === '[') {
+      throw new Error('一次只能导入一个扩展，请把数组拆成单个对象');
+    } else {
+      /* 直接丢一个 .html 进来：整个文件当面板，名字取 <title> 或文件名 */
+      const t = (txt.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1];
+      const nm = (t || String(filename || '').replace(/\.[^.]+$/, '') || '未命名扩展').trim();
+      o = { name: nm, type: 'html', html: txt };
+    }
+    const name = String(o.name || '').trim();
+    if (!name) throw new Error('缺少 name（扩展名称）');
+    const url = String(o.url || '').trim();
+    const html = String(o.html || '');
+    const type = url && !html.trim() ? 'link' : 'html';
+    if (type === 'html' && !html.trim()) throw new Error('缺少 html（面板内容），或改成填 url（站点地址）');
+    if (type === 'link' && !/^https?:\/\//i.test(url)) throw new Error('url 必须以 http:// 或 https:// 开头');
+    if (html.length > 400 * 1024) throw new Error('面板超过 400KB，建议精简一下或改用 url 方式');
+    return {
+      id: String(o.id || '').trim().replace(/[^\w.:-]/g, '') || addonSlug(name),
+      name: name.slice(0, 40),
+      desc: (String(o.desc || '').trim() || (type === 'link' ? url.replace(/^https?:\/\//i, '') : '自定义扩展')).slice(0, 80),
+      version: String(o.version || '1.0.0').slice(0, 16),
+      author: String(o.author || '').slice(0, 40),
+      icon: ADDON_ICONS[o.icon] ? o.icon : 'puzzle',
+      type, html, url,
+      enabled: o.enabled !== false,
+      at: Date.now()
+    };
+  }
+
+  const ADDON_DEMO = {
+    name: '阅读小助手',
+    desc: '示例：显示当前在读的书',
+    version: '1.0.0',
+    author: '墨读',
+    icon: 'star',
+    type: 'html',
+    html: `<div style="font:14px/1.7 system-ui;padding:20px;color:#1a1e26">
+  <h3 style="margin:0 0 10px">阅读小助手</h3>
+  <p id="ctx" style="color:#6b7280">正在读取当前状态…</p>
+  <button id="go" style="margin-top:8px;padding:7px 14px;border:0;border-radius:8px;background:#2b6ce0;color:#fff">回到书架</button>
+  <script>
+    parent.postMessage({ moread:'context' }, '*');
+    addEventListener('message', e => {
+      const d = e.data || {};
+      if (d.moread !== 'context') return;
+      const b = d.data && d.data.book;
+      document.getElementById('ctx').textContent = b
+        ? '在读：' + b.name + '（' + (d.data.chapterTitle || '第 ' + (b.chapter + 1) + ' 章') + '）'
+        : '还没打开书，去书架挑一本吧。';
+    });
+    document.getElementById('go').onclick = () => parent.postMessage({ moread:'shelf' }, '*');
+  <\/script>
+</div>`
+  };
+
+  function addonCard(a) {
+    return `<button class="ext-card" data-ext="addon:${esc(a.id)}">
+      <span class="ext-ico">${a.type === 'link' ? '<svg viewBox="0 0 24 24"><path d="M10 13.6a4 4 0 0 0 5.7 0l2.6-2.6a4 4 0 0 0-5.7-5.7l-1.3 1.3"/><path d="M14 10.4a4 4 0 0 0-5.7 0l-2.6 2.6a4 4 0 0 0 5.7 5.7l1.3-1.3"/></svg>' : `<svg viewBox="0 0 24 24">${addonIcon(a.icon)}</svg>`}</span>
+      <span class="ext-info"><b>${esc(a.name)}</b><i>${esc(a.desc)}</i></span>
+      <span class="ext-stat">v${esc(a.version)}${a.author ? ' · ' + esc(a.author) : ''}</span>
+    </button>`;
+  }
+
+  const extTitle = () => {
+    if (!S.ext) return '扩展';
+    if (S.ext.indexOf('addon:') === 0) {
+      const a = addonList().find(x => x.id === S.ext.slice(6));
+      return a ? a.name : '扩展';
+    }
+    return EXT_NAME[S.ext] || '扩展';
+  };
+
+  function renderExt() {
+    const v = $('#view-ext');
+    if (!v) return;
+    if (!S.ext) {
+      v.innerHTML = `
+        <div class="page-head"><h1>扩展</h1></div>
+        <div class="ext-grid">
+          ${EXT.map(e => `<button class="ext-card" data-ext="${e.k}">
+            <span class="ext-ico"><svg viewBox="0 0 24 24">${e.icon}</svg></span>
+            <span class="ext-info"><b>${e.name}</b><i>${e.desc}</i></span>
+            <span class="ext-stat">${esc(e.stat())}</span>
+          </button>`).join('')}
+          ${addonList().map(addonCard).join('')}
+          <button class="ext-card addon-add" data-ext="addon">
+            <span class="ext-ico"><svg viewBox="0 0 24 24">${ADDON_ICONS.plus}</svg></span>
+            <span class="ext-info"><b>添加扩展</b><i>导入开发者做的功能面板 · 附教程</i></span>
+            <span class="ext-stat">JSON / HTML</span>
+          </button>
+        </div>`;
+      $$('#view-ext [data-ext]').forEach(b => b.onclick = () => {
+        S.ext = b.dataset.ext;
+        const t = $('#tb-title');
+        if (t) t.textContent = extTitle();
+        renderExt();
+      });
+      return;
+    }
+    v.innerHTML = `<div id="ext-body"></div>`;
+    const host = $('#ext-body');
+    const back = document.createElement('button');
+    back.className = 'ext-back';
+    back.innerHTML = '<svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>扩展';
+    back.onclick = () => {
+      S.ext = null;
+      const t = $('#tb-title');
+      if (t) t.textContent = '扩展';
+      renderExt();
+    };
+    if (S.ext === 'sources') renderSources(host);
+    else if (S.ext === 'history') renderHistory(host);
+    else if (S.ext === 'stats') renderStats(host);
+    else if (S.ext === 'addon') renderAddonManager(host);
+    else if (S.ext.indexOf('addon:') === 0) renderAddonPanel(host, S.ext.slice(6));
+    /* 返回按钮插进子页自己的 .page-head，跟着吸顶一起走 */
+    const head = host.querySelector('.page-head');
+    if (head) head.insertBefore(back, head.firstChild); else host.insertBefore(back, host.firstChild);
+  }
+
+  /* ---------------- 添加扩展：导入 · 教程 · 管理 ---------------- */
+  const ADDON_EXT_RE = /\.(json|html?|txt)$/i;
+
+  /** 解析 + 落库（同名同 id 会问一下覆盖）。成功返回扩展对象，失败返回 null。 */
+  async function importAddon(raw, fname) {
+    let a;
+    try { a = parseAddon(raw, fname); } catch (e) { toast(e.message || String(e), 4000); return null; }
+    const arr = addonList();
+    const dup = arr.find(x => x.id === a.id || x.name === a.name);
+    if (dup) {
+      const ok = await confirmAsk({
+        title: '覆盖扩展',
+        text: `已经有「${esc(dup.name)}」了，用这次导入的内容覆盖它？`,
+        ok: '覆盖'
+      });
+      if (!ok) return null;
+      Object.assign(dup, a, { id: dup.id, at: Date.now() });
+    } else {
+      arr.push(a);
+    }
+    S.state.addons = arr;
+    save(true);
+    return a;
+  }
+
+  async function importAddonFile(file) {
+    if (!file) return;
+    let txt = '';
+    try { txt = await file.text(); } catch (e) { toast('读文件失败：' + (e.message || e)); return; }
+    const a = await importAddon(txt, file.name);
+    if (a) { toast(`已导入「${a.name}」`); renderExt(); }
+  }
+
+  function renderAddonManager(host) {
+    const list = addonList();
+    host.innerHTML = `
+      <div class="page-head"><h1>添加扩展</h1>
+        <span class="sub">${list.length ? `已安装 ${list.length} 个` : '还没有导入过扩展'}</span></div>
+      <div class="set-wrap one">
+        <div class="card">
+          <h3>导入扩展</h3>
+          <div class="addon-drop" id="addon-drop">
+            <b>把 .json / .html 拖进窗口</b>
+            <span>也可以粘贴到下面，或点「选文件」</span>
+          </div>
+          <textarea class="addon-text" id="addon-text" spellcheck="false"
+            placeholder='{"name":"我的扩展","desc":"一句话说明","html":"<div>你好，墨读</div>"}'></textarea>
+          <div class="addon-acts">
+            <button class="btn primary" id="addon-import">导入</button>
+            <button class="btn" id="addon-file">选文件…</button>
+            <button class="btn ghost" id="addon-demo">填入示例</button>
+            <input type="file" id="addon-input" accept=".json,.html,.htm,.txt,application/json,text/html" hidden />
+          </div>
+          <p class="addon-tip">两种扩展：<b>HTML 面板</b>（自带界面，最常用）或 <b>站点入口</b>（填一个网址，浏览器里打开）。导入后扩展菜单里就会多一张卡。</p>
+        </div>
+
+        <div class="card">
+          <h3>教程 · 三步做一个扩展</h3>
+          <ol class="addon-steps">
+            <li><b>写面板</b>：新建一个 <code>.html</code>，正常写 HTML / CSS / JS，不用管墨读的样式。</li>
+            <li><b>写清单</b>：把面板内容放进 <code>html</code> 字段（整段 HTML 转义成字符串），或者只填 <code>url</code> 做成站点入口。</li>
+            <li><b>导入</b>：把 JSON 拖进窗口、或粘贴到上面，成功后扩展菜单多一张卡，点开就是面板。</li>
+          </ol>
+          <pre class="addon-code">{
+  "name": "阅读小助手",
+  "desc": "显示当前在读的书",
+  "version": "1.0.0",
+  "author": "你的名字",
+  "icon": "star",
+  "html": "&lt;div&gt;你好，墨读&lt;/div&gt;"
+}</pre>
+          <p class="addon-tip">必填只有 <code>name</code> 和 <code>html</code>（或 <code>url</code>）。<code>icon</code> 可选 puzzle / star / timer / cloud / note / code / book。</p>
+        </div>
+
+        <div class="card">
+          <h3>面板怎么跟墨读说话</h3>
+          <pre class="addon-code">// 面板（iframe）里执行
+parent.postMessage({ moread:'toast', text:'你好' }, '*');
+parent.postMessage({ moread:'context' }, '*');      // 取当前在读
+parent.postMessage({ moread:'search', q:'三体' }, '*');
+parent.postMessage({ moread:'openBook', id:'…', chapter:0 }, '*');
+parent.postMessage({ moread:'shelf' }, '*');       // 回书架
+
+// 听宿主回复
+addEventListener('message', e => {
+  if (e.data &amp;&amp; e.data.moread === 'context') {
+    console.log(e.data.data);   // { book, chapterTitle, theme, fontSize }
+  }
+});</pre>
+          <p class="addon-tip">面板跑在沙箱里，读不到书库和存档；需要什么就问宿主。分发给别人只要给这一个 JSON 文件，对方导入即用。</p>
+        </div>
+
+        <div class="card">
+          <h3>已安装<span class="chip">${list.length} 个</span></h3>
+          ${list.length ? list.map(a => `
+            <div class="addon-row">
+              <span class="addon-row-ico"><svg viewBox="0 0 24 24">${addonIcon(a.icon)}</svg></span>
+              <span class="rl"><b>${esc(a.name)}</b>
+                <i>${esc(a.desc)} · v${esc(a.version)}${a.author ? ' · ' + esc(a.author) : ''}</i></span>
+              <button class="btn sm" data-addon-open="${esc(a.id)}">打开</button>
+              <button class="btn sm danger" data-addon-del="${esc(a.id)}">移除</button>
+            </div>`).join('') : `<div class="empty">还没有扩展，拖个 JSON 进来试试。</div>`}
+        </div>
+      </div>`;
+
+    const ta = $('#addon-text');
+    const doImport = async (raw, fname) => {
+      const a = await importAddon(raw, fname);
+      if (a) { toast(`已导入「${a.name}」`); renderExt(); }
+      return !!a;
+    };
+
+    $('#addon-import').onclick = () => {
+      const txt = (ta && ta.value || '').trim();
+      if (!txt) { toast('先粘贴扩展内容，或点「选文件」'); return; }
+      doImport(txt, '');
+    };
+    $('#addon-demo').onclick = () => {
+      if (ta) { ta.value = JSON.stringify(ADDON_DEMO, null, 2); ta.focus(); }
+      toast('这是一份能直接导入的示例');
+    };
+    $('#addon-input').onchange = async e => {
+      const f = e.target.files && e.target.files[0];
+      if (!f) return;
+      try { await doImport(await f.text(), f.name); } catch (err) { toast('读文件失败：' + (err.message || err)); }
+      e.target.value = '';
+    };
+    $('#addon-file').onclick = () => $('#addon-input').click();
+
+    /* 拖到这张卡片上也认：拖拽事件被全局接走时只改文案，见 bindDropZone */
+    const drop = $('#addon-drop');
+    drop.onclick = () => {
+      const inp = $('#addon-input');
+      if (inp) inp.click();
+    };
+
+    $$('[data-addon-open]').forEach(b => b.onclick = () => {
+      S.ext = 'addon:' + b.dataset.addonOpen;
+      const t = $('#tb-title');
+      if (t) t.textContent = extTitle();
+      renderExt();
+    });
+    $$('[data-addon-del]').forEach(b => b.onclick = async () => {
+      const a = addonList().find(x => x.id === b.dataset.addonDel);
+      if (!a) return;
+      const ok = await confirmAsk({
+        title: '移除扩展', text: `把「${esc(a.name)}」从扩展菜单里删掉？`, ok: '移除', danger: true
+      });
+      if (!ok) return;
+      S.state.addons = addonList().filter(x => x.id !== a.id);
+      save(true);
+      toast('已移除');
+      renderExt();
+    });
+  }
+
+  function renderAddonPanel(host, id) {
+    const a = addonList().find(x => x.id === id);
+    if (!a) {
+      host.innerHTML = `<div class="page-head"><h1>扩展</h1></div>
+        <div class="empty">这个扩展已经不在了。</div>`;
+      return;
+    }
+    const linkMode = a.type === 'link';
+    host.innerHTML = `
+      <div class="page-head addon-head"><h1>${esc(a.name)}</h1>
+        <span class="sub">${esc(a.desc)}</span>
+        <div class="head-tools">
+          ${linkMode ? '<button class="btn sm" id="addon-visit">在浏览器打开</button>' : ''}
+          <button class="btn sm ghost" id="addon-manage">管理</button>
+        </div>
+      </div>
+      ${linkMode ? `
+        <div class="addon-link">
+          <span class="ext-ico"><svg viewBox="0 0 24 24"><path d="M10 13.6a4 4 0 0 0 5.7 0l2.6-2.6a4 4 0 0 0-5.7-5.7l-1.3 1.3"/><path d="M14 10.4a4 4 0 0 0-5.7 0l-2.6 2.6a4 4 0 0 0 5.7 5.7l1.3-1.3"/></svg></span>
+          <b>${esc(a.name)}</b>
+          <i>${esc(a.url)}</i>
+          <button class="btn primary" id="addon-visit2">打开站点</button>
+        </div>` : `
+        <div class="addon-panel">
+          <iframe id="addon-frame" title="${esc(a.name)}" sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
+            srcdoc="${esc(a.html)}"></iframe>
+        </div>`}
+    `;
+    const open = () => {
+      try {
+        if (mo.openExternal) mo.openExternal(a.url);
+        else window.open(a.url, '_blank', 'noopener');
+      } catch (e) {
+        try { window.open(a.url, '_blank', 'noopener'); } catch (_) { toast('打不开这个地址'); }
+      }
+    };
+    ['#addon-visit', '#addon-visit2'].forEach(s => { const b = $(s); if (b) b.onclick = open; });
+    const mg = $('#addon-manage');
+    if (mg) mg.onclick = () => {
+      S.ext = 'addon';
+      const t = $('#tb-title');
+      if (t) t.textContent = EXT_NAME.addon;
+      renderExt();
+    };
+  }
+
+  /* 扩展面板 ↔ 宿主的唯一通道。只认这几条，别的一律忽略。 */
+  window.addEventListener('message', e => {
+    const d = e.data;
+    if (!d || typeof d !== 'object' || !d.moread) return;
+    const reply = obj => { try { e.source && e.source.postMessage(obj, '*'); } catch (_) { } };
+    if (d.moread === 'toast') { toast(String(d.text || '').slice(0, 200), 2600); return; }
+    if (d.moread === 'shelf') { setView('shelf'); return; }
+    if (d.moread === 'context') {
+      const b = R && R.book;
+      reply({
+        moread: 'context',
+        data: {
+          book: b ? { id: b.id, name: b.name, author: b.author || '', chapter: R.ci || 0 } : null,
+          chapterTitle: (R && R.title) || '',
+          theme: (S.state.settings || {}).theme || 'paper',
+          fontSize: (S.state.settings || {}).fontSize || 19,
+          count: (S.state.books || []).length
+        }
+      });
+      return;
+    }
+    if (d.moread === 'search') {
+      setView('search');
+      const kw = String(d.q || '').trim();
+      const inp = $('#search-input') || $('#quick-search');
+      if (kw && inp) { inp.value = kw; try { runSearch(kw); } catch (_) { } }
+      return;
+    }
+    if (d.moread === 'openBook' && d.id) {
+      try { openReader(String(d.id), parseInt(d.chapter, 10) || 0); } catch (_) { }
+    }
+  });
+
+  /** 切换搜索方式：书源 / 网页。两边共用同一个输入框和结果区。 */
+  function setSearchMode(mode) {
+    S.searchMode = mode === 'web' ? 'web' : 'src';
+    if (S.state && S.state.settings) { S.state.settings.searchMode = S.searchMode; save(); }
+    const qm = $('#quick-mode'); if (qm) qm.value = S.searchMode;
+    const q = $('#quick-search');
+    if (q) q.placeholder = S.searchMode === 'web' ? '按书名去网上找站 / 粘网址' : '搜索书名 / 作者';
+    /* 换方式等于换了一套结果，旧列表不能留着（书源结果混在网页结果里会误点）；
+       输入框里的词保留着，切过去直接按新方式再搜一遍 */
+    const v = $('#view-search');
+    if (v) v.dataset.touched = '';
+    if (S.view === 'search') {
+      renderSearch();
+      const inp = $('#search-input');
+      const kw = inp ? inp.value.trim() : '';
+      if (kw) runSearch(kw);
+    }
+  }
+
   function setView(v) {
+    /* 已经停在某个扩展子页 / 面板里，再点侧栏「扩展」先回菜单，跟返回键一致 */
+    if (v === 'ext' && S.view === 'ext' && S.ext) S.ext = null;
+    /* 书源 / 历史 / 统计已经收进扩展：老名字继续认，外部调用点（空书架引导、
+       搜索无结果的提示、快捷键）不用跟着改 */
+    if (v === 'sources' || v === 'history' || v === 'stats') { S.ext = v; v = 'ext'; }
+    if (v === 'web') { setSearchMode('web'); v = 'search'; }
+    if (v === 'bookmarks') v = 'shelf';        // 书签搬进阅读器了，别停在空页上
     S.view = v;
     $$('.rail-btn').forEach(b => b.classList.toggle('active', b.dataset.view === v));
     $$('.view').forEach(el => el.classList.toggle('active', el.id === 'view-' + v));
-    const names = { shelf: '书架', search: '搜索', sources: '书源', web: '网页搜书', bookmarks: '书签', history: '历史', stats: '统计', settings: '设置' };
+    const names = {
+      shelf: '书架', search: '搜索', ext: extTitle(),
+      settings: S.set ? setSecName() : '设置'
+    };
     $('#tb-title').textContent = names[v] || '';
     if (v === 'shelf') renderShelf();
     if (v === 'search') renderSearch();
-    if (v === 'sources') renderSources();
-    if (v === 'web') renderWeb();
-    if (v === 'bookmarks') renderBookmarks();
-    if (v === 'history') renderHistory();
-    if (v === 'stats') renderStats();
+    if (v === 'ext') renderExt();
     if (v === 'settings') renderSettings();
   }
 
@@ -411,13 +931,24 @@
   function bindDropZone() {
     const dz = $('#dropzone');
     if (!dz) return;                 // 安卓版摘掉了拖放区
+    /* 在「扩展 → 添加扩展」页时，拖进来的是扩展清单而不是书：文案与去向都要换 */
+    const addonMode = () => S.view === 'ext' && S.ext === 'addon';
     let depth = 0;
-    window.addEventListener('dragenter', e => { e.preventDefault(); depth++; dz.classList.add('on'); });
+    window.addEventListener('dragenter', e => {
+      e.preventDefault(); depth++;
+      const label = dz.firstElementChild;
+      if (label) label.textContent = addonMode() ? '松开以导入扩展（JSON / HTML）' : '松开以导入本地书籍';
+      dz.classList.add('on');
+    });
     window.addEventListener('dragover', e => e.preventDefault());
     window.addEventListener('dragleave', () => { if (--depth <= 0) { depth = 0; dz.classList.remove('on'); } });
     window.addEventListener('drop', async e => {
       e.preventDefault(); depth = 0; dz.classList.remove('on');
       const list = [...(e.dataTransfer.files || [])];
+      if (addonMode() && list.length && ADDON_EXT_RE.test(list[0].name)) {
+        importAddonFile(list[0]);
+        return;
+      }
       const files = list.map(f => f.path).filter(Boolean);   // Electron：File 带真实路径
       if (files.length) { doImport(files); return; }
       /* 浏览器里 File 没有 path：交给网页桥读进虚拟文件系统再导入 */
@@ -607,7 +1138,7 @@
         <div class="hero-body">
           <div class="kicker">继 续 阅 读</div>
           <h2>${esc(heroBook.name)}</h2>
-          <div class="meta">${esc(heroBook.author || '佚名')} · ${heroBook.kind === 'local' ? '本地书' : esc(heroBook.sourceName || '在线')} · 共 ${heroBook.total || '?'} 章</div>
+          <div class="meta">${esc(heroBook.author || '佚名')} · ${heroBook.kind === 'local' ? '本地书' : esc(heroBook.sourceName || '在线')} · 共 ${bodyChapterCount(heroBook) || '?'} 章</div>
           <div class="prog"><i style="width:${pct}%"></i></div>
           <div class="prog-txt">${p ? '读到 ' + esc(p.title || '') + ' · ' + pct + '%' : '尚未开始'}</div>
           <div class="hero-actions">
@@ -658,15 +1189,15 @@
           <div class="web-start-btns">
             <button class="btn primary" data-start="import">导入本地书（TXT / EPUB）</button>
             <button class="btn" data-start="restore">从备份文件恢复</button>
-            <button class="btn" data-start="source">去书源找网络小说</button>
+            <button class="btn" data-start="source">搜一本网络小说</button>
           </div>
           <p class="web-start-tip">${onDeviceStore()
             ? '从手机「阅读」App 或墨读导出的备份，在这里恢复一次就永久留在服务器上。'
             : '换设备、或清理过浏览器数据后，用「从备份文件恢复」把书架和进度找回来。'}</p>
         </div>`
       : `<div class="empty" style="grid-column:1/-1">书架还是空的。<br>${isAndroidApp()
-        ? '点右上角 <b>导入</b> 选手机里的 txt / epub，或去「书源」搜网络小说。'
-        : '拖入 TXT / EPUB，或去「书源」搜索网络小说。'}</div>`);
+        ? '点右上角 <b>导入</b> 选手机里的 txt / epub，或用右上角的<b>放大镜</b>搜网络小说。'
+        : '拖入 TXT / EPUB，或用右上角的<b>放大镜</b>搜索网络小说。'}</div>`);
 
     /* 网页版空书架已经有引导卡，底部那条「拖进窗口」的提示是重复的，先收起来 */
     const dh = $('.drop-hint');
@@ -678,7 +1209,7 @@
         const k = btn.dataset.start;
         if (k === 'import') importBooks();
         else if (k === 'restore') restoreFromZip();
-        else if (k === 'source') setView('web');
+        else if (k === 'source') { setSearchMode('src'); setView('search'); }
       };
     });
 
@@ -740,7 +1271,7 @@
     const groups = S.state.groups;
     const cur = b.groupId || 'g_default';
     openModal(`<h3>${esc(b.name)}</h3>
-      <p class="desc">${esc(b.author || '佚名')} · ${b.kind === 'local' ? '本地书' : '在线书 · ' + esc(b.sourceName || '')} · ${b.total || 0} 章
+      <p class="desc">${esc(b.author || '佚名')} · ${b.kind === 'local' ? '本地书' : '在线书 · ' + esc(b.sourceName || '')} · ${bodyChapterCount(b)} 章
       ${b.intro ? '<br>' + esc(b.intro.slice(0, 120)) : ''}</p>
       <div class="form-grid">
         <div class="field"><label>归入分组</label>
@@ -766,7 +1297,11 @@
       try {
         const src = srcForBook(b);
         if (!src) throw new Error('书源不存在');
-        const { chapters, info, tocUrl } = await Engine.getToc(mo.net, src, b.bookUrl);
+        const { chapters, info, tocUrl } = await Engine.getToc(netGet, src, b.bookUrl, {
+          tocUrl: b.tocUrl && b.tocUrl !== b.bookUrl ? b.tocUrl : '',
+          expect: b.total || 0,
+          reverse: !!(b.readConfig && b.readConfig.reverseToc)
+        });
         b.chapters = chapters; b.total = chapters.length; b.updatedAt = Date.now();
         if (tocUrl) b.tocUrl = tocUrl;
         b.tocFixed = true;   // 用户手动更新过，别再后台偷偷改
@@ -810,30 +1345,71 @@
   }
   window.__closeModal = closeModal;
 
-  /* ---------------- 搜索（只搜书源） ----------------
-   * 这里只做「书源搜索 → 加入书架」；找站点/粘网址走「网页搜书」那一页。
-   * 两边混在一起时，用户会把搜索引擎的结果页当成书加进书架，越用越乱。 */
+  /* ---------------- 搜索（书源 / 网页 二合一） ----------------
+   * 以前是两个入口：侧栏「网页」是一个小浏览器，「书源搜索」另开一页。
+   * 现在合成一个搜索框，左边下拉选「书源」还是「网页」：
+   *   · 书源 —— 在本地书源里找书，搜到直接加书架（快、能换源）
+   *   · 网页 —— 用搜索引擎找站点，按书归并成卡片，可预览 / 加书架
+   * 两种结果都落在同一个 #search-results 里，样子一致，操作一致。 */
+  const ENGINE_NAMES = [['bing', '必应'], ['baidu', '百度'], ['sogou', '搜狗'], ['so360', '360']];
+  const webEngine = () => (S.state.settings.webSearch && S.state.settings.webSearch.engine) || 'bing';
+
+  function searchHint() {
+    if (S.searchMode === 'web') {
+      return `<div class="empty">网页搜书：输入书名去搜索引擎找站点，或直接粘一个目录页网址。<br>
+        同名的书在多个站会合成一张卡，可以点站点标签换站，<b>预览</b> 能先看目录和正文再加书架。<br>
+        站点有反爬时可能抓不到，换个站或换个引擎再试。</div>`;
+    }
+    return `<div class="empty">书源搜索：在已启用的书源里找书，搜到直接加书架，同名多源可以换源。<br>
+      想按网站自己找（包括漫画站）、或者书源里压根没有——把上面的方式切到 <b>网页</b>。<br>
+      没有书源？去 <a class="link" id="go-src-manage">扩展 → 书源</a> 导入 Legado 书源 JSON。</div>`;
+  }
+
   function renderSearch() {
     const v = $('#view-search');
-    if (v.dataset.ready) return;
-    v.dataset.ready = '1';
-    v.innerHTML = `
-      <div class="page-head">
-        <h1>书源搜索</h1>
-        <span class="sub" id="search-sub"></span>
-        <div class="head-tools">
-          <div class="searchbox">
-            <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/></svg>
-            <input id="search-input" placeholder="输入书名或作者，回车搜索" />
+    if (!v) return;
+    if (!v.dataset.ready) {
+      v.dataset.ready = '1';
+      v.innerHTML = `
+        <div class="page-head">
+          <h1>搜索</h1>
+          <span class="sub" id="search-sub"></span>
+          <div class="head-tools">
+            <div class="searchbox">
+              <select id="search-mode" class="smode" title="搜索方式">
+                <option value="src">书源</option>
+                <option value="web">网页</option>
+              </select>
+              <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/></svg>
+              <input id="search-input" placeholder="输入书名或作者，回车搜索" />
+            </div>
+            <select id="search-engine" class="tb-select" title="网页搜书用的搜索引擎">
+              ${ENGINE_NAMES.map(([k, n]) => `<option value="${k}">${n}</option>`).join('')}
+            </select>
+            <button class="btn primary" id="btn-do-search">搜索</button>
           </div>
-          <button class="btn primary" id="btn-do-search">搜索</button>
         </div>
-      </div>
-      <div class="list" id="search-results"><div class="empty">这里只搜「书源」，搜到直接加书架。<br>想按网站自己找（包括漫画站），去 <a class="link" id="go-web">网页搜书</a>；<br>没有书源？去「书源」导入 Legado 书源 JSON。</div></div>`;
-    $('#search-input').addEventListener('keydown', e => { if (e.key === 'Enter') runSearch(e.target.value.trim()); });
-    $('#btn-do-search').onclick = () => runSearch($('#search-input').value.trim());
-    const gw = $('#go-web');
-    if (gw) gw.onclick = () => setView('web');
+        <div class="list" id="search-results"></div>`;
+      $('#search-input').addEventListener('keydown', e => { if (e.key === 'Enter') runSearch(e.target.value.trim()); });
+      $('#btn-do-search').onclick = () => runSearch($('#search-input').value.trim());
+      $('#search-mode').onchange = e => setSearchMode(e.target.value);
+      $('#search-engine').onchange = e => {
+        S.state.settings.webSearch.engine = e.target.value;
+        save(true);
+        const kw = $('#search-input').value.trim();
+        if (kw && S.searchMode === 'web') runSearch(kw);
+      };
+    }
+    $('#search-mode').value = S.searchMode;
+    const eng = $('#search-engine');
+    if (eng) { eng.value = webEngine(); eng.style.display = S.searchMode === 'web' ? '' : 'none'; }
+    const inp = $('#search-input');
+    if (inp) inp.placeholder = S.searchMode === 'web' ? '按书名去网上搜站点，或粘网址' : '输入书名或作者，回车搜索';
+    if (!v.dataset.touched) {
+      $('#search-results').innerHTML = searchHint();
+      const gs = $('#go-src-manage');
+      if (gs) gs.onclick = () => setView('sources');
+    }
   }
 
   /** 书源太多时不能全量去搜：优先书架上用得到的、搜成功过的 */
@@ -860,7 +1436,12 @@
   async function runSearch(kw) {
     if (!kw) return;
     renderSearch();
+    const view = $('#view-search');
+    if (view) view.dataset.touched = '1';
+    const inp = $('#search-input');
+    if (inp) inp.value = kw;
     const seq = ++searchSeq;
+    if (S.searchMode === 'web') { runWebSearch(kw, seq); return; }
     const all = S.state.sources.filter(s => s.enabled && s.searchUrl);
     const cap = clamp(S.state.settings.searchLimit || 40, 1, 500);
     const srcs = pickSearchSources(all, cap);
@@ -885,7 +1466,7 @@
     });
 
     if (!srcs.length) {
-      $('#search-progress').innerHTML = '没有启用的书源 —— <a class="link" id="go-src">去书源页</a>';
+      $('#search-progress').innerHTML = '没有启用的书源 —— <a class="link" id="go-src">去扩展 → 书源</a>';
       $('#go-src').onclick = () => setView('sources');
       return;
     }
@@ -909,7 +1490,7 @@
         if (seq !== searchSeq) return;
         try {
           const t0 = performance.now();
-          const r = await withTimeout(Engine.search(mo.net, s, kw), 9000);
+          const r = await withTimeout(Engine.search(netGet, s, kw), 9000);
           const ms = Math.round(performance.now() - t0);
           s.lastTest = Date.now(); s.lastLatency = ms; s.lastCount = r.length; s.lastError = '';
           if (r.length) hitSrc++;
@@ -931,31 +1512,89 @@
     }
   }
 
+  /* 搜索结果是「一本书 × N 个源」。以前每个源单独一行、书名还可能是站点名，
+     十条记录看起来像十本不同的书。现在按书名合并成一张卡片，
+     书源收进标签里（用户要的就是「书名 + 是哪个源」），点进去还能换源。
+     只按书名合并是因为同一本书在不同源上作者字段经常一个有一个没有
+     （「扑街天线」vs「佚名」）；卡片里的作者取第一个非「佚名」的。 */
+  function resKey(name) {
+    return String(name || '').replace(/[\s·•・,，.。!！?？:：;；"'“”‘’()（）\[\]【】<>《》_\-—~～|/\\]/g, '').toLowerCase();
+  }
+
+  function groupResults(list) {
+    const map = new Map();
+    for (const r of list) {
+      if (!r || !r.name) continue;
+      const k = resKey(r.name);
+      let g = map.get(k);
+      if (!g) {
+        g = { name: r.name, author: r.author, kind: r.kind, intro: r.intro, lastChapter: r.lastChapter, coverUrl: r.coverUrl, rel: r.rel || 0, alts: [] };
+        map.set(k, g);
+      }
+      if ((!g.author || g.author === '佚名') && r.author && r.author !== '佚名') g.author = r.author;
+      g.alts.push(r);
+      if (!g.coverUrl && r.coverUrl) g.coverUrl = r.coverUrl;
+      if (!g.lastChapter && r.lastChapter) g.lastChapter = r.lastChapter;
+      if (!g.kind && r.kind) g.kind = r.kind;
+      if (!g.intro && r.intro) g.intro = r.intro;
+      if ((r.rel || 0) > g.rel) g.rel = r.rel;
+    }
+    const qrank = r => {
+      const q = (sourceById(r.sourceId) || {}).quality;
+      return q === 'great' ? 0 : q === 'ok' ? 1 : q === 'poor' ? 3 : q === 'dead' ? 4 : 2;
+    };
+    const groups = [...map.values()];
+    for (const g of groups) {
+      g.alts.sort((a, b) => (qrank(a) - qrank(b)) || (b.coverUrl ? 1 : 0) - (a.coverUrl ? 1 : 0));
+    }
+    groups.sort((a, b) => (b.rel - a.rel) || (b.alts.length - a.alts.length));
+    return groups;
+  }
+
   function paintOnline(list) {
     const box = $('#search-online');
     if (!box) return;
-    if (!list.length) { box.innerHTML = `<div class="empty">没有找到结果，换个关键词，或检查书源规则。</div>`; return; }
-    box.innerHTML = `<div class="src-label">网络 · ${list.length}</div>` + list.slice(0, 80).map((r, i) => `
-      <div class="row-card click" data-prev="${i}">
-        ${r.coverUrl ? `<img src="${esc(r.coverUrl)}" style="width:34px;height:46px;object-fit:cover;border-radius:4px" onerror="this.style.visibility='hidden'">`
-          : `<div class="ico">${esc((r.name || '?')[0])}</div>`}
-        <div class="body">
-          <div class="t">${esc(r.name)}</div>
-          <div class="s">${esc(r.author)} · ${esc(r.sourceName)}${r.lastChapter ? ' · ' + esc(r.lastChapter) : ''}</div>
-        </div>
-        <div class="act">
-          <button class="btn sm" data-prev-btn="${i}">预览</button>
-          <button class="btn sm primary" data-add="${i}">加入书架</button>
-        </div>
-      </div>`).join('');
-    $$('[data-prev]').forEach(el => el.onclick = e => {
-      if (e.target.closest('[data-add]')) return;
-      previewOnlineBook(list[+el.dataset.prev]);
+    if (!list.length) {
+      box.innerHTML = `<div class="empty">这次没有搜到这本书。<br>书名里有错字、或者站点改名都会搜不到 —— 换个短一点的关键词再试；<br>也可以到「设置 → 每次搜索的书源数」调大，或切到<a class="link" id="res-go-web">网页搜书</a>直接找站。</div>`;
+      const gw = $('#res-go-web');
+      if (gw) gw.onclick = () => { setSearchMode('web'); };
+      return;
+    }
+    const groups = groupResults(list);
+    box.innerHTML = `<div class="src-label">网络 · ${groups.length} 本（共 ${list.length} 条，来自 ${new Set(list.map(r => r.sourceId)).size} 个源）</div>`
+      + groups.slice(0, 60).map((g, i) => {
+        const srcNames = g.alts.map(a => a.sourceName).filter(Boolean);
+        const chips = srcNames.slice(0, 3).map(n => `<span class="chip res-src">${esc(n)}</span>`).join('')
+          + (srcNames.length > 3 ? `<span class="chip res-src more">+${srcNames.length - 3}</span>` : '');
+        return `<div class="row-card click res-card" data-g="${i}">
+          ${g.coverUrl ? `<img class="res-cover" src="${esc(g.coverUrl)}" alt="" onerror="this.style.visibility='hidden'">`
+            : `<div class="ico">${esc((g.name || '?')[0])}</div>`}
+          <div class="body">
+            <div class="t">${esc(g.name)}${g.kind ? `<span class="chip res-kind">${esc(g.kind)}</span>` : ''}</div>
+            <div class="s">${esc(g.author || '佚名')}${g.lastChapter ? ' · ' + esc(g.lastChapter) : ''}</div>
+            <div class="res-srcs">${chips}${g.alts.length > 1 ? `<span class="chip res-n">${g.alts.length} 个源，可换源</span>` : ''}</div>
+          </div>
+          <div class="act">
+            <button class="btn sm" data-prev-btn="${i}">预览</button>
+            <button class="btn sm primary" data-add="${i}">加入书架</button>
+          </div>
+        </div>`;
+      }).join('');
+    $$('[data-g]').forEach(el => el.onclick = e => {
+      if (e.target.closest('[data-add]') || e.target.closest('[data-prev-btn]')) return;
+      const g = groups[+el.dataset.g];
+      previewOnlineBook(g.alts[0], g.alts);
+    });
+    $$('[data-prev-btn]').forEach(b => b.onclick = e => {
+      e.stopPropagation();
+      const g = groups[+b.dataset.prevBtn];
+      previewOnlineBook(g.alts[0], g.alts);
     });
     $$('[data-add]').forEach(b => b.onclick = async e => {
       e.stopPropagation();
+      const g = groups[+b.dataset.add];
       b.disabled = true; b.textContent = '添加中…';
-      await addOnlineBook(list[+b.dataset.add]);
+      await addOnlineBook(g.alts[0]);
       b.textContent = '已加入';
     });
   }
@@ -965,7 +1604,8 @@
    * 预览先把简介和目录抓回来给人看，确认无误再加；「试读」能直接看第一章正文。 */
   const pvCache = new Map();
 
-  async function previewOnlineBook(r) {
+  async function previewOnlineBook(r, alts) {
+    const list = Array.isArray(alts) && alts.length ? alts : [r];
     const src = sourceById(r.sourceId);
     const inShelf = S.state.books.find(b => b.bookUrl === r.bookUrl);
     openModal(`<div class="pv-top">
@@ -973,7 +1613,11 @@
         <div class="pv-meta">
           <div class="pv-name">${esc(r.name)}</div>
           <div class="pv-author">${esc(r.author || '佚名')}</div>
-          <div class="pv-tags"><span class="chip">${esc(r.sourceName || (src && src.name) || '')}</span>${r.kind ? `<span class="chip">${esc(r.kind)}</span>` : ''}</div>
+          <div class="pv-tags">
+            <span class="chip tag">${esc(r.sourceName || (src && src.name) || '')}</span>
+            ${r.kind ? `<span class="chip">${esc(r.kind)}</span>` : ''}
+            ${list.length > 1 ? `<button class="btn sm" id="pv-switch">换源 · ${list.length} 个</button>` : ''}
+          </div>
           <div class="pv-intro" id="pv-intro">${esc(r.intro || '（这个源没有给简介）')}</div>
         </div>
       </div>
@@ -984,6 +1628,9 @@
         <button class="btn" onclick="window.__closeModal()">关闭</button>
         <button class="btn primary" id="pv-add">${inShelf ? '已在书架' : '加入书架'}</button>
       </div>`, true);
+
+    const swBtn = $('#pv-switch');
+    if (swBtn) swBtn.onclick = () => showSourcePicker(r, list);
 
     const addBtn = $('#pv-add');
     addBtn.disabled = !!inShelf;
@@ -1003,7 +1650,7 @@
     const fetchToc = async () => {
       if (!src) throw new Error('这个书源已经不在了，换一个源或去网页搜书看看');
       if (pvCache.has(key)) return pvCache.get(key);
-      const t = await withTimeout(Engine.getToc(mo.net, src, r.bookUrl), 25000);
+      const t = await withTimeout(Engine.getToc(netGet, src, r.bookUrl), 25000);
       pvCache.set(key, t);
       return t;
     };
@@ -1016,7 +1663,7 @@
           chapters = t.chapters;
         }
         if (!chapters.length) throw new Error('这个源没给目录，先试试加入书架');
-        readPreview(r, src, chapters[0]);
+        readPreview(r, src, chapters[0], list);
       } catch (e) { toast('打不开：' + (e.message || e)); }
       btn.disabled = false; btn.textContent = '试读';
     };
@@ -1042,7 +1689,7 @@
         box.innerHTML = chapters.slice(0, 30).map((c, i) =>
           `<button class="pv-ch" data-ci="${i}">${esc(c.title)}</button>`).join('')
           + (chapters.length > 30 ? `<div class="hint">只显示前 30 章，共 ${chapters.length} 章</div>` : '');
-        $$('.pv-ch').forEach(b => b.onclick = () => readPreview(r, src, chapters[+b.dataset.ci]));
+        $$('.pv-ch').forEach(b => b.onclick = () => readPreview(r, src, chapters[+b.dataset.ci], list));
       }
     } catch (e) {
       const box = $('#pv-toc');
@@ -1051,12 +1698,189 @@
       const msg = /Cannot read|undefined|null is not|not a function/i.test(raw)
         ? '这个源的目录规则失效了，换一个源试试'
         : raw;
-      if (box) box.innerHTML = `<div class="hint">目录没取到：${esc(msg)}<br>可以换一个源，或先加入书架再「更新目录」。</div>`;
+      const tip = /换一个源|换源/.test(msg) ? '' : '<br>可以换个源，或先加入书架再「更新目录」。';
+      if (box) box.innerHTML = `<div class="hint">目录没取到：${esc(msg)}${tip}</div>`;
+    }
+  }
+
+  /** 预览里的换源：同一本书的其他书源，点一行直接换过去看目录 */
+  function showSourcePicker(cur, list) {
+    const qname = { great: '优质', ok: '有效', poor: '较差', dead: '失效' };
+    openModal(`<h3 class="pv-title">换源 · ${esc(cur.name)}</h3>
+      <p class="desc">同一个源偶尔目录/正文会失效，换一个往往就好了。点一行直接切过去看目录。</p>
+      <div class="sw-list" id="pv-src-list">${list.map((r, i) => {
+        const q = (sourceById(r.sourceId) || {}).quality;
+        const on = r.bookUrl === cur.bookUrl;
+        return `<div class="sw-item ${on ? 'cur' : ''}" data-i="${i}">
+          <div class="sw-ico">${esc((r.sourceName || '源')[0])}</div>
+          <div class="sw-body">
+            <div class="sw-t">${esc(r.sourceName || '未知源')}<span class="chip">${esc(r.author || '佚名')}</span>${q ? `<span class="chip q-${q}">${qname[q] || ''}</span>` : ''}${on ? '<span class="chip on">正在看</span>' : ''}</div>
+            <div class="sw-s">${esc(r.lastChapter || r.bookUrl)}</div>
+          </div>
+          <button class="btn sm ${on ? '' : 'primary'}">${on ? '当前' : '看这个源'}</button>
+        </div>`;
+      }).join('')}</div>
+      <div class="modal-actions"><button class="btn" onclick="window.__closeModal()">关闭</button></div>`, true);
+    $$('#pv-src-list [data-i]').forEach(el => el.onclick = () => {
+      const r = list[+el.dataset.i];
+      if (!r) return;
+      previewOnlineBook(r, list);
+    });
+  }
+
+
+  /* ---------------- 网页书预览 ----------------
+   * 以前网页搜书只有一个「加入书架」：用户不知道点进去是目录页、详情页还是一篇文章，
+   * 加完才发现读不了。这里跟书源预览一样，先把书名/简介/目录/正文摆出来再决定。
+   * 目录补全统一交给 Engine.sniffBook（见引擎里的「网页书嗅探」）。 */
+
+  /** 用嗅探出来的规则拼一个临时「源」，正文/目录都能像书源那样取 */
+  function webPseudoSource(url, d) {
+    let site = '';
+    try { site = new URL(url).origin; } catch (e) { site = ''; }
+    return {
+      id: '__web', name: '网页抓取', url: site, charset: 'auto', type: 'web',
+      headers: site ? { Referer: site + '/' } : undefined,
+      ruleSearch: {}, ruleBookInfo: {},
+      ruleToc: (d && d.toc && d.toc.rule) || {},
+      ruleContent: (d && d.content) ? { content: d.content.selector } : {}
+    };
+  }
+
+  async function previewWebBook(url, preset) {
+    openModal(`<div class="pv-top">
+        <div class="pv-cover ph">…</div>
+        <div class="pv-meta">
+          <div class="pv-name">正在分析页面…</div>
+          <div class="pv-author">${esc(hostOf(url))}</div>
+          <div class="pv-tags"><span class="chip tag">网页抓取</span></div>
+          <div class="pv-intro">正在读取这本书的目录和简介，稍等。</div>
+        </div>
+      </div>
+      <div class="pv-toc-head">目录 <span class="sub" id="pv-count"></span></div>
+      <div class="pv-toc" id="pv-toc"><div class="hint">正在获取…</div></div>
+      <div class="modal-actions">
+        <button class="btn left" id="pv-try" disabled>试读</button>
+        <button class="btn" onclick="window.__closeModal()">关闭</button>
+        <button class="btn primary" id="pv-add" disabled>加入书架</button>
+      </div>`, true);
+
+    const t0 = Date.now();
+    const box = $('#pv-toc');
+    let painted = '';
+
+    /* 先把手上已有的东西画出来（目录可能只有「最新章节」十来条），补全后再画一次。
+       这样点开就有反应，而不是盯着「正在获取…」等两三个往返。 */
+    const paint = (d, finalUrl, partial) => {
+      const info = d.info || {};
+      const name = (info.name || d.title || hostOf(finalUrl) || '未命名').replace(/[_-].*$/, '').trim().slice(0, 40) || '未命名';
+      const chapters = d.toc ? d.toc.chapters : [];
+      const comicN = d.comic ? d.comic.count : 0;
+      const r = {
+        name, author: info.author || '佚名', bookUrl: finalUrl,
+        coverUrl: info.coverUrl || '', intro: info.intro || '',
+        sourceName: '网页抓取', __web: true
+      };
+      const src = webPseudoSource(finalUrl, d);
+
+      const top = $('.pv-top');
+      if (top) {
+        top.querySelector('.pv-cover').outerHTML = `<div class="pv-cover ${r.coverUrl ? '' : 'ph'}">${r.coverUrl ? `<img src="${esc(r.coverUrl)}" alt="" onerror="this.parentNode.classList.add('ph')">` : esc(name[0])}</div>`;
+        top.querySelector('.pv-name').textContent = name;
+        top.querySelector('.pv-author').textContent = r.author;
+        top.querySelector('.pv-tags').innerHTML = `<span class="chip tag">${esc(Engine.siteLabel(hostOf(finalUrl)) || '网页抓取')}</span>`
+          + (comicN >= 2 ? '<span class="chip">漫画</span>' : '')
+          + (chapters.length ? `<span class="chip">${chapters.length} 章</span>` : '');
+        top.querySelector('.pv-intro').textContent = r.intro || (comicN >= 2 ? '这一页是漫画图，没有简介。' : '（这个页面没有简介）');
+      }
+
+      const cnt = $('#pv-count');
+      const secs = ((Date.now() - t0) / 1000).toFixed(1);
+      if (cnt) cnt.textContent = chapters.length
+        ? `共 ${chapters.length} 章${partial ? ' · 正在补全…' : ` · ${secs}s`}`
+        : (comicN >= 2 ? `图片 ${comicN} 张` : (partial ? '正在找目录…' : '没有找到目录'));
+
+      const addBtn = $('#pv-add'), tryBtn = $('#pv-try');
+      addBtn.disabled = false;
+      addBtn.textContent = '加入书架';
+      addBtn.onclick = async () => {
+        addBtn.disabled = true; addBtn.textContent = '添加中…';
+        try {
+          await addWebBook(finalUrl, d);
+          addBtn.textContent = '已加入';
+        } catch (e) {
+          addBtn.disabled = false; addBtn.textContent = '加入书架';
+          toast('加入失败：' + (e.message || e));
+        }
+      };
+      const back = () => previewWebBook(finalUrl);
+
+      if (chapters.length) {
+        const key = chapters.length + '|' + (partial ? 1 : 0);
+        if (painted !== key) {
+          painted = key;
+          const show = chapters.slice(0, 40);
+          box.innerHTML = show.map((c, i) =>
+            `<button class="pv-ch" data-ci="${i}">${esc(c.title)}</button>`).join('')
+            + (chapters.length > show.length || partial
+              ? `<div class="hint">${partial ? '正在补全目录' : `只显示前 ${show.length} 章`}，共 ${chapters.length} 章</div>` : '');
+          $$('.pv-ch').forEach(b => {
+            b.onclick = () => readPreview(r, src, chapters[+b.dataset.ci], null, back);
+          });
+          box.scrollTop = 0;
+        }
+        tryBtn.disabled = false;
+        tryBtn.onclick = () => readPreview(r, src, chapters[0], null, back);
+      } else if (comicN >= 2) {
+        box.innerHTML = `<div class="hint">这一页是漫画图（${comicN} 张），没有目录 —— 加入后按「单页」读，点下面的「试读」先看看图能不能正常显示。</div>`;
+        tryBtn.disabled = false;
+        tryBtn.onclick = () => readPreview(r, src, { title: name, url: finalUrl }, null, back);
+      } else {
+        box.innerHTML = `<div class="hint">${partial ? '正在找这本书的目录…' : '这个页面里没有目录，只有一篇正文 —— 加入后只有这一页，不能按章翻。<br>想要按章读，请打开这本书的目录页再预览。'}</div>`;
+        tryBtn.disabled = !partial;
+      }
+      return r;
+    };
+
+    try {
+      let html = '', finalUrl = (preset && preset.url) || url;
+      let d = preset && preset.d;
+      if (!d) {
+        const r = await netGet({ url, charset: 'auto', timeout: 15000 });
+        if (!r || r.ok === false) throw new Error('打不开这个地址：' + ((r && r.error) || '网络错误'));
+        html = r.text || '';
+        finalUrl = r.url || url;
+        d = Engine.detectPage(html, finalUrl);
+      } else if (preset.html) {
+        html = preset.html;
+      } else {
+        /* 只给了分析结果没给原文：补一次（有缓存，通常 0ms） */
+        const r = await netGet({ url: finalUrl, charset: 'auto', timeout: 15000 });
+        if (r && r.ok !== false) html = r.text || '';
+      }
+      if (d.serp) throw new Error('这是搜索结果页，不是书；点下面某一条进到书页再预览');
+      if (Engine.pageBlocked(html, d.title)) throw new Error('这个站拦了自动抓取（人机验证），换一家站再试');
+
+      paint(d, finalUrl, true);
+
+      /* 补全目录：同页「目录」链接 / 章节页的「返回目录」/ 站点固定路径，三条路并行 */
+      const res = await Engine.sniffBook(netGet, finalUrl, {
+        page: html ? { html, url: finalUrl } : null,
+        detected: d, timeout: 15000
+      });
+      const full = paint(res.d, res.url, false);
+
+      /* 预热第一章：点「试读」时不用再等一个完整往返 */
+      const ch0 = res.d.toc && res.d.toc.chapters[0];
+      if (ch0) netGet({ url: ch0.url, charset: 'auto', timeout: 12000 }).catch(() => { });
+      if (full && !res.d.toc && res.d.url !== finalUrl) finalUrl = res.d.url;
+    } catch (e) {
+      box.innerHTML = `<div class="hint">${esc(e.message || e)}</div>`;
     }
   }
 
   /** 弹窗里读一章（不加入书架也能看，判断这本书到底对不对） */
-  async function readPreview(r, src, ch) {
+  async function readPreview(r, src, ch, alts, back) {
     openModal(`<h3 class="pv-title">${esc(r.name)}</h3>
       <div class="pv-ch-title">${esc(ch.title)}</div>
       <div class="pv-read" id="pv-read"><div class="hint">正在加载…</div></div>
@@ -1064,17 +1888,25 @@
         <button class="btn left" id="pv-back">返回目录</button>
         <button class="btn primary" id="pv-add2">加入书架</button>
       </div>`, true);
-    $('#pv-back').onclick = () => previewOnlineBook(r);
+    $('#pv-back').onclick = () => (typeof back === 'function' ? back() : previewOnlineBook(r, alts));
     $('#pv-add2').onclick = async () => {
       const b = $('#pv-add2');
       b.disabled = true; b.textContent = '添加中…';
-      await addOnlineBook(r);
-      b.textContent = '已加入';
+      try {
+        if (r.__web) await addWebBook(r.bookUrl);
+        else await addOnlineBook(r);
+        b.textContent = '已加入';
+      } catch (e) {
+        b.disabled = false; b.textContent = '加入书架';
+        toast('加入失败：' + (e.message || e));
+      }
     };
     const box = $('#pv-read');
     try {
-      const c = await withTimeout(Engine.getContent(mo.net, src, ch.url), 20000);
+      const c = await withTimeout(Engine.getContent(netGet, src, ch.url), 20000);
       let paras = c.paras || [];
+      if (c.blocked) throw new Error('这个站要求人机验证（或本章是 VIP 章节），过一会儿再试，或换个源');
+      if (c.fail === 'json') throw new Error('这个源的正文是加密接口（返回 JSON 密文），本机解不开');
       if (paras.some(isRemoteImg)) paras = await resolveImgs(paras, src);
       if (!paras.length) throw new Error('正文为空');
       box.innerHTML = parasMap(paras, 360);
@@ -1098,7 +1930,7 @@
     renderShelf();
     toast(`已加入《${r.name}》，正在获取目录…`);
     try {
-      const toc = await Engine.getToc(mo.net, src, r.bookUrl);
+      const toc = await Engine.getToc(netGet, src, r.bookUrl);
       const chapters = toc.chapters, info = toc.info || {};
       book.chapters = chapters;
       book.total = chapters.length;
@@ -1108,7 +1940,8 @@
       if (info.author) book.author = info.author;
       save(true);
       renderShelf();
-      toast(`《${book.name}》目录 ${chapters.length} 章`);
+      if (!chapters.length) toast(`《${book.name}》已加入，但这个源没给目录 —— 在书架里长按「换源」换一个源`);
+      else toast(`《${book.name}》目录 ${chapters.length} 章`);
     } catch (e) {
       toast('目录获取失败：' + (e.message || e));
     }
@@ -1116,10 +1949,8 @@
   }
 
   /* ===========================================================
-     网页搜书（内置浏览器 + 自动嗅探加书架）
+     网页搜书（抓页面 → 本机识别 → 加书架）
      =========================================================== */
-  const WEB = { built: false, view: null, lastUrl: '' };
-
   const ENGINES = {
     bing: k => 'https://www.bing.com/search?q=' + encodeURIComponent(k),
     baidu: k => 'https://www.baidu.com/s?wd=' + encodeURIComponent(k),
@@ -1129,100 +1960,6 @@
 
   function isUrlLike(s) {
     return /^(https?:\/\/|www\.)\S+$/i.test(s.trim());
-  }
-
-  function renderWeb() {
-    if (isAndroidApp()) return renderWebMobile();
-    const v = $('#view-web');
-    if (WEB.built) { updateWebNav(); return; }
-
-    v.innerHTML = `
-      <div class="web-bar">
-        <div class="wb-nav">
-          <button class="wbtn" id="w-back" title="后退"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
-          <button class="wbtn" id="w-fwd" title="前进"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button>
-          <button class="wbtn" id="w-reload" title="刷新"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg></button>
-        </div>
-        <input id="w-url" class="w-url" spellcheck="false" placeholder="输入网址，或直接输入书名搜索（回车）" />
-        <button class="btn sm" id="w-go">打开</button>
-        <button class="btn sm" id="w-sniff">
-          <svg viewBox="0 0 24 24" style="width:14px;height:14px"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/></svg>
-          嗅探本页
-        </button>
-        <select id="w-engine" class="w-engine" title="搜索引擎">
-          ${[['bing', '必应'], ['baidu', '百度'], ['sogou', '搜狗'], ['so360', '360']].map(([k, n]) =>
-            `<option value="${k}" ${(S.state.settings.webSearch.engine || 'bing') === k ? 'selected' : ''}>${n}</option>`).join('')}
-        </select>
-      </div>
-      <div class="web-body">
-        <div class="web-host" id="w-host"></div>
-        <div class="web-empty" id="w-empty">
-          <div class="we-box">
-            <div class="we-t">网页搜书</div>
-            <div class="we-s">在上面输入网址，或直接输入书名回车；也可以用搜索引擎找到小说站，再点「嗅探本页」把书加进书架。</div>
-            <div class="we-acts">
-              <button class="btn sm" data-we="https://www.bing.com">打开必应</button>
-              <button class="btn sm" data-we="https://www.baidu.com">打开百度</button>
-              <button class="btn sm" data-we="paste">粘贴地址</button>
-            </div>
-            <ul class="we-tips">
-              <li>「嗅探本页」会自动找目录和正文，为这本书生成抓取规则</li>
-              <li>加进书架后按章节读，和书源的书一样能记进度、换源、朗读</li>
-              <li>部分站点会拦截抓取，换个页面或稍后再试</li>
-            </ul>
-          </div>
-        </div>
-        <div class="web-loading" id="w-loading"><i></i></div>
-        <div class="web-panel" id="w-panel"></div>
-      </div>`;
-
-    const wv = document.createElement('webview');
-    wv.id = 'w-view';
-    wv.setAttribute('partition', 'persist:moread-web');
-    wv.setAttribute('allowpopups', 'false');
-    wv.setAttribute('src', S.state.settings.webSearch.url || 'about:blank');
-    $('#w-host').appendChild(wv);
-    WEB.view = wv;
-    WEB.built = true;
-
-    wv.addEventListener('did-start-loading', () => $('#w-loading').classList.add('on'));
-    wv.addEventListener('did-stop-loading', () => {
-      $('#w-loading').classList.remove('on');
-      updateWebNav();
-    });
-    const onNav = e => {
-      WEB.lastUrl = e.url || wv.getURL();
-      $('#w-url').value = /^about:blank/i.test(WEB.lastUrl) ? '' : WEB.lastUrl;
-      $('#w-empty').style.display = /^https?:/i.test(WEB.lastUrl) ? 'none' : '';
-      S.state.settings.webSearch.url = WEB.lastUrl;
-      save();
-    };
-    wv.addEventListener('did-navigate', onNav);
-    wv.addEventListener('did-navigate-in-page', onNav);
-    wv.addEventListener('new-window', e => { if (e.url) wv.loadURL(e.url); });
-    wv.addEventListener('page-title-updated', e => { $('#tb-title').textContent = '网页 · ' + (e.title || '').slice(0, 26); });
-
-    $('#w-back').onclick = () => { try { if (wv.canGoBack()) wv.goBack(); } catch (e) {} };
-    $('#w-fwd').onclick = () => { try { if (wv.canGoForward()) wv.goForward(); } catch (e) {} };
-    $('#w-reload').onclick = () => { try { wv.reload(); } catch (e) {} };
-    $('#w-go').onclick = () => webGo($('#w-url').value.trim());
-    $('#w-url').addEventListener('keydown', e => { if (e.key === 'Enter') webGo(e.target.value.trim()); });
-    $('#w-engine').onchange = e => { S.state.settings.webSearch.engine = e.target.value; save(true); };
-    $('#w-sniff').onclick = () => sniffCurrentPage();
-    $$('#w-empty [data-we]').forEach(b => b.onclick = async () => {
-      const t = b.dataset.we;
-      if (t === 'paste') {
-        try {
-          const txt = await navigator.clipboard.readText();
-          if (txt && txt.trim()) webGo(txt.trim());
-          else toast('剪贴板是空的');
-        } catch (e) { toast('读不到剪贴板，手动粘贴到地址栏吧'); }
-        return;
-      }
-      webGo(t);
-    });
-    $('#w-empty').style.display = /^https?:/i.test(WEB.lastUrl || S.state.settings.webSearch.url || '') ? 'none' : '';
-    updateWebNav();
   }
 
   /* ================= 手机端网页搜书（抓取式） =================
@@ -1238,7 +1975,7 @@
     return document.documentElement.classList.contains('is-android');
   }
 
-  const WA = { built: false, stack: [], busy: false, lastUrl: '' };
+  const WA = { built: false, stack: [], busy: false, lastUrl: '', query: '', upTok: 0, elapsed: 0 };
 
   function hostOf(u) {
     try { return new URL(u).host.replace(/^www\./, ''); } catch (e) { return ''; }
@@ -1272,50 +2009,37 @@
     return (ENGINES[eng] || ENGINES.bing)(s);
   }
 
-  function renderWebMobile() {
-    if (WA.built) return;
-    WA.built = true;
-    WEB.built = true;
-    const eng = S.state.settings.webSearch.engine || 'bing';
-    const v = $('#view-web');
-    v.innerHTML = `
-      <div class="wa-bar">
-        <input id="wa-input" class="wa-input" spellcheck="false" enterkeyhint="search"
-               placeholder="输入书名，或粘贴小说站网址">
-        <button class="btn sm primary" id="wa-go">搜索</button>
-      </div>
-      <div class="wa-tools">
-        <select id="wa-engine" class="wa-engine" title="搜索引擎">
-          ${[['bing', '必应'], ['baidu', '百度'], ['sogou', '搜狗'], ['so360', '360']]
-            .map(([k, n]) => `<option value="${k}" ${eng === k ? 'selected' : ''}>${n}</option>`).join('')}
-        </select>
-        <button class="btn xs" id="wa-paste">粘贴网址</button>
-        <button class="btn xs" id="wa-back" disabled>← 返回</button>
+  /* 搜索结果页里的「网页」模式：抓一页、按书归并成卡片，落在 #search-results 里。
+     和书源搜索共用同一个结果区，卡片样式也一样。 */
+  async function runWebSearch(kw, seq) {
+    const box = $('#search-results');
+    if (!box) return;
+    const engName = (ENGINE_NAMES.find(e => e[0] === webEngine()) || [, '必应'])[1];
+    const sub = $('#search-sub');
+    if (sub) sub.textContent = `网页 · ${engName} · 抓取后在本机识别`;
+    box.innerHTML = `<div class="wa-tools">
+        <button class="btn xs" id="wa-back" disabled>← 返回上一页</button>
+        <span class="wa-hint-s">搜不到就换个引擎，或直接把小说站的目录页网址粘进来</span>
       </div>
       <div class="wa-list" id="wa-list"></div>`;
-    $('#wa-go').onclick = () => waFetch($('#wa-input').value);
-    $('#wa-input').addEventListener('keydown', e => { if (e.key === 'Enter') waFetch(e.target.value); });
-    $('#wa-engine').onchange = e => { S.state.settings.webSearch.engine = e.target.value; save(true); };
-    $('#wa-paste').onclick = async () => {
-      try {
-        const t = ((await navigator.clipboard.readText()) || '').trim();
-        if (!t) return toast('剪贴板是空的');
-        $('#wa-input').value = t;
-        waFetch(t);
-      } catch (e) { toast('读不到剪贴板，长按输入框粘贴吧'); }
-    };
-    $('#wa-back').onclick = () => {
+    WA.stack = [];
+    WA.busy = false;
+    WA.lastUrl = '';
+    const back = $('#wa-back');
+    if (back) back.onclick = () => {
       const prev = WA.stack.pop();
-      $('#wa-back').disabled = !WA.stack.length;
+      if (back) back.disabled = !WA.stack.length;
       if (prev) waFetch(prev, true);
-      else waHome();
     };
-    waHome();
+    await waFetch(kw);
+    if (seq !== searchSeq) return;
   }
 
   function waHome() {
     WA.lastUrl = '';
-    $('#wa-list').innerHTML = `
+    const box = $('#wa-list');
+    if (!box) return;
+    box.innerHTML = `
       <div class="wa-home">
         <div class="wa-home-t">网页搜书</div>
         <div class="wa-home-s">输入书名用搜索引擎找站，或把小说站的目录页地址直接粘进来。
@@ -1330,17 +2054,23 @@
     if (!raw || WA.busy) return;
     const url = resolveWebUrl(raw);
     const list = $('#wa-list');
+    if (!list) return;                       // 已经离开搜索页
     if (!isBack && WA.lastUrl && WA.lastUrl !== url) {
       WA.stack.push(WA.lastUrl);
       if (WA.stack.length > 12) WA.stack.shift();
     }
-    $('#wa-back').disabled = !WA.stack.length;
-    $('#wa-input').value = raw;
+    const backBtn = $('#wa-back');
+    if (backBtn) backBtn.disabled = !WA.stack.length;
+    const inp = $('#wa-input');
+    if (inp) inp.value = raw;
+    WA.query = isUrlLike(raw) ? '' : raw;
     WA.busy = true;
+    WA.upTok = (WA.upTok || 0) + 1;
     list.innerHTML = `<div class="wa-loading"><i></i><span>正在抓取 ${esc(hostOf(url) || '页面')} …</span></div>`;
+    const t0 = Date.now();
     let r;
     try {
-      r = await mo.net({ url, charset: 'auto' });
+      r = await netGet({ url, charset: 'auto', timeout: 15000 });
     } catch (e) {
       r = { ok: false, error: e.message || String(e) };
     }
@@ -1359,28 +2089,54 @@
     const finalUrl = r.url || url;
     WA.lastUrl = finalUrl;
     const txt = r.text || '';
-    /* 被反爬拦下来的页面通常很短且带验证字样，直接说清楚，别让用户以为是站点没内容。
-       阈值放宽到 9000：搜狗的拦截页有 5KB 多，只是正文较长的正常页面不会有这些字样。 */
-    if (txt.length < 9000 && /安全验证|人机验证|验证码|captcha|访问异常|拒绝访问|滑动验证|反爬/i.test(txt)) {
+    /* 被反爬拦下来的页面通常很短且带验证字样，直接说清楚，别让用户以为是站点没内容 */
+    const blocked = Engine.pageBlocked(txt, (txt.match(/<title>([\s\S]*?)<\/title>/i) || [])[1]);
+    if (blocked) {
       list.innerHTML = `
         <div class="wa-card bad">
           <div class="wa-card-t">这个站拦了自动抓取</div>
-          <div class="wa-card-s">${esc(hostOf(finalUrl))} 要求人机验证，换个搜索引擎或换一家站点试试。</div>
+          <div class="wa-card-s">${esc(hostOf(finalUrl))} ${blocked === 'cloudflare' ? '走了 Cloudflare 人机验证' : '要求人机验证'}，换个搜索引擎或换一家站点试试。</div>
         </div>
         <div class="wa-src">${esc(hostOf(finalUrl))}</div>`;
       return;
     }
+    const serpHint = isSerpUrl(finalUrl) || !WA.query;
     let d;
     try {
-      d = Engine.detectPage(txt, finalUrl);
+      /* 搜索页只要链接：跳过目录/正文/漫画那一圈，页面再大也是毫秒级 */
+      d = Engine.detectPage(txt, finalUrl, serpHint ? { light: true } : undefined);
     } catch (e) {
-      d = { info: {}, toc: null, content: null, links: [], title: '' };
+      d = { info: {}, toc: null, content: null, links: [], title: '', serp: false };
     }
-    renderWaResult(d, finalUrl, isSerpUrl(finalUrl));
+    WA.elapsed = Date.now() - t0;
+    renderWaResult(d, finalUrl, isSerpUrl(finalUrl) || !!d.serp, { html: txt, upgrading: !d.toc || (d.toc.chapters || []).length < 15 });
+    /* 详情页常常只挂十来章「最新章节」：先把页面画出来，再后台把真目录补上 */
+    if (!d.serp && !isSerpUrl(finalUrl)) upgradeWa(finalUrl, d, txt);
   }
 
-  function renderWaResult(d, url, serp) {
+  /** 后台补全目录：升级后如果章数变多/多出正文，就重画一次 */
+  async function upgradeWa(url, d, html) {
+    const tok = WA.upTok || 0;
+    const t0 = Date.now();
+    if (d.toc && d.toc.chapters.length >= 30) return;
+    const box = $('#wa-list');
+    const card = box && box.querySelector('.wa-card.ok [data-up-tip], .wa-card.ok .wa-up-tip');
+    if (card) card.textContent = '正在补全目录…';
+    let res;
+    try {
+      res = await Engine.sniffBook(netGet, url, { page: html ? { html, url } : null, detected: d, timeout: 15000 });
+    } catch (e) { return; }
+    if (tok !== (WA.upTok || 0)) return;              // 用户已经翻到别的页面了
+    const before = d.toc ? d.toc.chapters.length : 0;
+    const after = res.d.toc ? res.d.toc.chapters.length : 0;
+    if (after <= before && !(!d.content && res.d.content)) return;
+    renderWaResult(res.d, res.url, false, { noUpgrade: true, elapsed: Date.now() - t0 });
+  }
+
+  function renderWaResult(d, url, serp, opts) {
     const list = $('#wa-list');
+    if (!list) return;
+    const o = opts || {};
     const host = hostOf(url);
     /* 引擎自己认出这是搜索结果页时也算数（各家域名太多，光靠 URL 判断会漏） */
     serp = serp || !!d.serp;
@@ -1400,28 +2156,96 @@
       /* 只剩一个域名（baidu.com）的条目对用户没有意义，宁可不显示 */
       .filter(l => l.title && !WA_NAV.test(l.title) && !/^[\w-]+(\.[\w-]+)+$/.test(l.title))
       .slice(0, 40);
-    const readable = !serp && !!(d.toc || d.content);
     const tocN = d.toc ? d.toc.chapters.length : 0;
     const chars = d.content ? d.content.chars : 0;
     const comicN = d.comic ? d.comic.count : 0;
     const name = (d.info && d.info.name) || d.title || host || '未识别书名';
     const author = (d.info && d.info.author) || '';
-    /* 顺序很重要：先排「搜索页 / 目录页 / 漫画页 / 单页正文」，每种的按钮和说明都不一样。
-       以前只有「加入书架」，用户一点就把搜索页、详情页当成书收进书架了。 */
-    let card;
+    const elapsed = o.elapsed != null ? o.elapsed : (WA.elapsed || 0);
+
+    /* ---------- 搜索页：按「书」归并成卡片，站点做成标签（跟书源搜索一致） ---------- */
     if (serp) {
-      card = `<div class="wa-card bad">
-           <div class="wa-card-t">${links.length ? `搜索到 ${links.length} 个结果` : '这一页没读出结果'}</div>
-           <div class="wa-card-s">${links.length
-             ? '这是搜索引擎的结果页，不能当书加。点下面的条目进站，进到能读的页面后再加。'
-             : '搜索引擎的页面版式经常变，也可能是被限流了。换「必应」再搜一次，或把小说站的目录页地址直接粘进来'}</div>
-         </div>`;
-    } else if (tocN >= 3) {
+      const key = WA.query || '';
+      const books = Engine.serpBooks(d.links || [], key);
+      const others = books.length ? [] : links.slice(0, 20);
+      const secs = elapsed ? ` · ${(elapsed / 1000).toFixed(1)}s` : '';
+      const head = `<div class="wa-src">${esc(host)} · ${books.length
+        ? `${books.length} 本书 · 同一本在多个站会合成一张卡`
+        : '没在这一页读到书'}${secs}</div>`;
+      if (!books.length) {
+        list.innerHTML = head + `
+          <div class="wa-card bad">
+            <div class="wa-card-t">这一页没读出能读的书</div>
+            <div class="wa-card-s">可能是搜索引擎限流，或结果页版式变了。换个引擎再搜一次，或换一个短一点的关键词；
+              如果结果里有「XX小说网」，也可以直接点下面的链接进去。</div>
+          </div>
+          ${links.length ? `<div class="wa-label">页面里的链接 · ${links.length}</div>
+            <div class="wa-items">${waItemHtml(links, 0)}</div>` : ''}`;
+        bindWaItems(links);
+        return;
+      }
+      list.innerHTML = head + `<div class="wb-tip">点站点标签换站 · 「预览」可以先看目录和正文再决定</div>
+        <div class="wb-list">${books.map((g, i) => {
+        const first = g.sites[0];
+        return `<div class="wb-card" data-bi="${i}" data-cur="${esc(first.url)}">
+          <div class="wb-head">
+            <div class="wb-cover">${esc((g.name || '?')[0])}</div>
+            <div class="wb-info">
+              <div class="wb-name">${esc(g.name)}</div>
+              <div class="wb-sub">${esc(g.author || '佚名')}${g.sites.length > 1 ? ` · ${g.sites.length} 个站` : ''}</div>
+              <div class="wb-sites">${g.sites.map((s, j) => `<button class="wb-site${j === 0 ? ' on' : ''}" data-bs="${i}:${j}" data-u="${esc(s.url)}">${esc(s.label)}</button>`).join('')}</div>
+            </div>
+          </div>
+          <div class="wb-act">
+            <button class="btn sm primary" data-bp="${i}">预览</button>
+            <button class="btn sm" data-ba="${i}">加入书架</button>
+          </div>
+        </div>`;
+      }).join('')}</div>
+      ${links.length ? `<button class="wa-more" id="wa-more">全部 ${links.length} 条原始结果（含百科、视频等）</button>
+        <div class="wa-items" id="wa-others" hidden>${waItemHtml(links, 0)}</div>` : ''}`;
+
+      $$('[data-bs]').forEach(el => el.onclick = e => {
+        e.stopPropagation();
+        const card = el.closest('.wb-card');
+        $$('.wb-site', card).forEach(x => x.classList.remove('on'));
+        el.classList.add('on');
+        card.dataset.cur = el.dataset.u;
+      });
+      $$('[data-bp]').forEach(b => b.onclick = e => {
+        e.stopPropagation();
+        const card = b.closest('.wb-card');
+        previewWebBook(card.dataset.cur);
+      });
+      $$('[data-ba]').forEach(b => b.onclick = async e => {
+        e.stopPropagation();
+        const u = b.closest('.wb-card').dataset.cur;
+        b.disabled = true; b.textContent = '分析中…';
+        try { await addWebBook(u); b.textContent = '已加入'; b.classList.add('done'); }
+        catch (err) { b.disabled = false; b.textContent = '加入书架'; toast('加入失败：' + (err.message || err)); }
+      });
+      const more = $('#wa-more');
+      if (more) more.onclick = () => {
+        const box = $('#wa-others');
+        box.hidden = !box.hidden;
+        more.textContent = box.hidden ? `全部 ${links.length} 条原始结果（含百科、视频等）` : '收起原始结果';
+      };
+      bindWaItems(links);
+      return;
+    }
+
+    /* ---------- 普通页面：目录页 / 漫画页 / 单页正文 ---------- */
+    const readable = !!(d.toc || d.content);
+    const partial = tocN > 0 && tocN < 15 && !o.noUpgrade;
+    let card;
+    if (tocN >= 3) {
       card = `<div class="wa-card ok">
            <div class="wa-card-t">${esc(String(name).slice(0, 40))}</div>
            <div class="wa-card-s">${esc(author || '佚名')} · 目录 ${tocN} 章${comicN ? ` · 图片 ${comicN} 张` : ''}${chars ? ` · 正文 ${chars} 字` : ''}</div>
+           ${partial ? '<div class="wa-up-tip">正在补全目录…</div>' : ''}
            <div class="wa-card-a">
              <button class="btn sm primary" id="wa-add">加入书架</button>
+             <button class="btn sm" id="wa-prev2">预览</button>
              ${d.toc ? `<button class="btn sm" id="wa-add-toc">只导入目录</button>` : ''}
            </div>
          </div>`;
@@ -1431,9 +2255,10 @@
            <div class="wa-card-s">这一页是漫画图（${comicN} 张），没有目录。加入后按「单话」读，翻页看下一话要回到目录页重新加。</div>
            <div class="wa-card-a">
              <button class="btn sm primary" id="wa-add">加入书架（就这一话）</button>
+             <button class="btn sm" id="wa-prev2">预览</button>
            </div>
          </div>`;
-    } else if (chars) {
+    } else if (chars && !d.content.weak) {
       card = `<div class="wa-card bad">
            <div class="wa-card-t">这一页是一篇网页正文，不是书的目录</div>
            <div class="wa-card-s">${esc(String(name).slice(0, 30))} · ${chars} 字。加入后只有这一页，不能按章翻。建议先找到这本书的目录页（下面带「目录 / 章节列表」的条目），再从那页加。</div>
@@ -1442,19 +2267,23 @@
     } else {
       card = `<div class="wa-card bad">
            <div class="wa-card-t">这一页没有目录或正文</div>
-           <div class="wa-card-s">${links.length ? '多半是书籍详情页：点下面「查看目录」那类条目进目录页，再从目录页加入书架' : '换个链接，或把小说站的目录页地址直接粘进来'}</div>
+           <div class="wa-card-s">${(partial || o.upgrading) ? '正在找这本书的目录…' : (links.length ? '多半是书籍详情页：点下面「目录」那类条目进目录页，或直接用下面的结果预览' : '换个链接，或把小说站的目录页地址直接粘进来')}</div>
          </div>`;
     }
+    /* 认出来是一本书之后，页面上那些「武侠仙侠 / 作品百科」的导航链接就没用了，
+       默认收起来，免得把书卡挤下去 */
     list.innerHTML = `
-      <div class="wa-src">${esc(hostOf(url))}${readable ? '' : ' · 只作浏览'}</div>
+      <div class="wa-src">${esc(host)}${readable ? '' : ' · 只作浏览'}${elapsed ? ` · ${(elapsed / 1000).toFixed(1)}s` : ''}</div>
       ${card}
-      ${links.length ? `<div class="wa-label">页面里的链接 · ${links.length}</div>
-        <div class="wa-items">
-          ${links.map((l, i) => `<button class="wa-item" data-wa-open="${i}">
-            <span class="wa-item-t">${esc(l.title)}</span>
-            <span class="wa-item-u">${esc(hostOf(l.url) || '')}</span>
-          </button>`).join('')}
-        </div>` : ''}`;
+      ${links.length ? `<button class="wa-more" id="wa-links">页面里的链接 · ${links.length}</button>
+        <div class="wa-items" id="wa-links-box" ${readable ? 'hidden' : ''}>${waItemHtml(links, 0)}</div>` : ''}`;
+    const lk = $('#wa-links');
+    if (lk) lk.onclick = () => {
+      const box2 = $('#wa-links-box');
+      box2.hidden = !box2.hidden;
+      lk.textContent = box2.hidden ? `页面里的链接 · ${links.length}` : '收起页面里的链接';
+    };
+
     const addBtn = $('#wa-add');
     if (addBtn) {
       addBtn.onclick = async () => {
@@ -1469,120 +2298,74 @@
         }
       };
     }
+    const pv2 = $('#wa-prev2');
+    if (pv2) pv2.onclick = () => previewWebBook(url, { d, url });
     const at = $('#wa-add-toc');
     if (at) at.onclick = () => addWebBook(url, d, true);
+    bindWaItems(links);
+  }
+
+  function waItemHtml(links) {
+    return links.map((l, i) => `<span class="wa-item" data-wa-open="${i}">
+            <span class="wa-item-t">${esc(l.title)}</span>
+            <span class="wa-item-u">${esc(hostOf(l.url) || '')}</span>
+            <span class="wa-item-a">
+              <button class="btn xs primary" data-wa-prev="${i}">预览</button>
+              <button class="btn xs" data-wa-add="${i}">加入书架</button>
+            </span>
+          </span>`).join('');
+  }
+
+  function bindWaItems(links) {
     $$('[data-wa-open]').forEach(el => {
-      el.onclick = () => waFetch(links[+el.dataset.waOpen].url);
+      el.onclick = e => {
+        if (e.target.closest('button')) return;
+        waFetch(links[+el.dataset.waOpen].url);
+      };
     });
-  }
-
-  function updateWebNav() {
-    const wv = WEB.view;
-    if (!wv) return;
-    try {
-      $('#w-back').disabled = !wv.canGoBack();
-      $('#w-fwd').disabled = !wv.canGoForward();
-    } catch (e) { /* 未就绪 */ }
-  }
-
-  function webGo(input) {
-    if (!input) return;
-    const wv = WEB.view;
-    if (!wv) return;
-    let url;
-    if (isUrlLike(input)) {
-      url = input.startsWith('http') ? input : 'https://' + input;
-    } else {
-      const eng = S.state.settings.webSearch.engine || 'bing';
-      url = (ENGINES[eng] || ENGINES.bing)(input);
-    }
-    wv.loadURL(url);
-    $('#w-url').value = url;
-    $('#w-panel').classList.remove('open');
-  }
-
-  async function webviewHtml() {
-    const wv = WEB.view;
-    if (!wv) return '';
-    try {
-      return await wv.executeJavaScript('document.documentElement.outerHTML', true);
-    } catch (e) {
-      return '';
-    }
-  }
-
-  async function sniffCurrentPage() {
-    const wv = WEB.view;
-    if (!wv) return;
-    const panel = $('#w-panel');
-    panel.classList.add('open');
-    panel.innerHTML = `<div class="wp-head">正在分析页面…</div>`;
-    let url = '';
-    try { url = wv.getURL(); } catch (e) { url = WEB.lastUrl; }
-    const html = await webviewHtml();
-    if (!html) {
-      panel.innerHTML = `<div class="wp-head">读不到页面内容</div><div class="wp-body"><p class="hint">页面还没加载完，或该站点禁止读取。稍等一下再试。</p></div>`;
-      return;
-    }
-    const d = Engine.detectPage(html, url);
-    paintSniff(d, url);
-  }
-
-  function paintSniff(d, url) {
-    const panel = $('#w-panel');
-    const tocInfo = d.toc ? `识别到目录 ${d.toc.chapters.length} 章` : '未识别到目录';
-    const contentInfo = d.content ? `正文 ${d.content.chars} 字` : '未识别到正文';
-    const comicN = d.comic ? d.comic.count : 0;
-    /* 搜索结果页不是书：页面上直接说清楚，别等用户点了「加为书」才报错 */
-    const isSerp = isSerpUrl(url) || !!d.serp;
-    const readable = !isSerp && !!(d.toc || d.content || comicN >= 2);
-    const author = (d.links.length > 1 ? '' : d.info.author); // 列表页上的「作者：X」往往是某一本书的，不显示
-    panel.innerHTML = `
-      <div class="wp-head">本页分析 <button class="wbtn" id="wp-close" title="关闭">×</button></div>
-      <div class="wp-body">
-        <div class="wp-card">
-          <div class="wp-title">${esc(d.info.name || d.title || '未识别书名')}${comicN ? ' <span class="chip">漫画</span>' : ''}</div>
-          <div class="wp-sub">${author ? esc(author) + ' · ' : ''}${tocInfo} · ${contentInfo}${comicN ? ` · 图片 ${comicN} 张` : ''}</div>
-          <div class="wp-act">
-            <button class="btn sm primary" id="wp-add-page" ${readable ? '' : 'disabled'}>${comicN && !d.toc ? '加书架（这一话）' : '把本页加为书'}</button>
-            ${d.toc ? `<button class="btn sm" id="wp-add-toc">只导入目录（${d.toc.chapters.length} 章）</button>` : ''}
-          </div>
-          ${readable ? '' : `<div class="hint" style="margin-top:8px">${isSerp
-            ? '这是搜索结果页，不能当书加。点下面的条目进站，进到目录页再加。'
-            : '这一页没有目录也没有正文，可以点下面的书籍链接进去再嗅探。'}</div>`}
-        </div>
-        <div class="wp-label">本页的书籍链接 · ${d.links.length}</div>
-        <div class="wp-list">
-          ${d.links.length ? d.links.map((l, i) => `
-            <div class="wp-item">
-              <div class="wp-item-t" title="${esc(l.title)}">${esc(l.title)}</div>
-              <div class="wp-item-a">
-                <button class="btn xs" data-wp-open="${i}">打开</button>
-                <button class="btn xs primary" data-wp-add="${i}">加书架</button>
-              </div>
-            </div>`).join('') : '<div class="hint">这一页没找到像书籍的链接。试试打开书的详情页，或直接粘贴目录页地址。</div>'}
-        </div>
-      </div>`;
-    $('#wp-close').onclick = () => panel.classList.remove('open');
-    const addPage = $('#wp-add-page');
-    if (addPage) addPage.onclick = () => {
-      addPage.disabled = true;
-      addWebBook(url, d).catch(e => { addPage.disabled = false; toast(e.message || String(e)); });
-    };
-    const at = $('#wp-add-toc');
-    if (at) at.onclick = () => addWebBook(url, d, true).catch(e => toast(e.message || String(e)));
-    $$('[data-wp-open]').forEach(b => b.onclick = () => {
-      WEB.view.loadURL(d.links[+b.dataset.wpOpen].url);
-      panel.classList.remove('open');
+    /* 网页搜出来的每一条也能先预览再决定加不加，跟书源搜索一致 */
+    $$('[data-wa-prev]').forEach(b => b.onclick = e => {
+      e.stopPropagation();
+      previewWebBook(links[+b.dataset.waPrev].url);
     });
-    $$('[data-wp-add]').forEach(b => b.onclick = async () => {
+    $$('[data-wa-add]').forEach(b => b.onclick = async e => {
+      e.stopPropagation();
       b.disabled = true; b.textContent = '分析中…';
-      try { await addWebBook(d.links[+b.dataset.wpAdd].url); b.textContent = '已加入'; }
-      catch (e) { b.disabled = false; b.textContent = '加书架'; toast(e.message || String(e)); }
+      try { await addWebBook(links[+b.dataset.waAdd].url); b.textContent = '已加入'; }
+      catch (err) { b.disabled = false; b.textContent = '加入书架'; toast('加入失败：' + (err.message || err)); }
     });
   }
 
   /** 把一个网页地址变成书架里的书：抓页面 → 找目录/正文 → 生成规则 */
+  /**
+   * 漫画单页站：顺着「下一话 / 下一章」把后面几话串起来（最多 12 话）。
+   * 不加这一步，加了书架也只有一页图，读者每话都得回浏览器里重新加一次。
+   */
+  async function expandComicChain(startUrl, d0) {
+    const out = [{ title: (d0.info.name || d0.title || '第1话').trim().slice(0, 40), url: startUrl }];
+    const seen = new Set([startUrl]);
+    let curUrl = startUrl, curHtml = d0.__html || '';
+    for (let i = 0; i < 12; i++) {
+      if (!curHtml) {
+        const r = await netGet({ url: curUrl, charset: 'auto' }).catch(() => null);
+        if (!r || r.ok === false) break;
+        curHtml = r.text;
+      }
+      const next = Engine.nextChapterLink(curHtml, curUrl);
+      if (!next || seen.has(next)) break;
+      seen.add(next);
+      const r2 = await netGet({ url: next, charset: 'auto' }).catch(() => null);
+      if (!r2 || r2.ok === false) break;
+      const dd = Engine.detectPage(r2.text, r2.url || next);
+      if (dd.serp) break;
+      const t = (dd.info.name || dd.title || '').trim().slice(0, 40) || ('第' + (out.length + 1) + '话');
+      out.push({ title: t, url: r2.url || next });
+      curUrl = r2.url || next;
+      curHtml = r2.text;
+    }
+    return out;
+  }
+
   async function addWebBook(url, detected, forceToc) {
     if (!url) return;
     const exists = S.state.books.find(b => b.bookUrl === url);
@@ -1590,61 +2373,24 @@
     /* 搜索结果页 / 首页 / 分类页不是书：加进去就是「只能看网站首页」那种假书 */
     if (isSerpUrl(url)) throw new Error('这是搜索结果页，不是书；先点进书籍详情页再添加');
 
-    let d = detected;
-    if (!d) {
-      const r = await mo.net({ url, charset: 'auto' });
-      if (!r.ok) throw new Error('打不开这个地址：' + r.error);
-      d = Engine.detectPage(r.text, r.url || url);
-    }
+    /* 目录、正文规则、漫画判定一次嗅完；同一页刚才预览过，这里基本全命中缓存 */
+    const res = await Engine.sniffBook(netGet, url, { detected: detected || null, timeout: 15000 });
+    const d = res.d;
+    url = res.url || url;
     if (d.serp) throw new Error('这一页是搜索结果，点进书籍页面再加');
-
-    /* 详情页找不到目录 → 找「目录/章节」链接再抓一次（漫画站也走这条路） */
-    if (!d.toc) {
-      const r = await mo.net({ url, charset: 'auto' });
-      if (r.ok) {
-        const doc = new DOMParser().parseFromString(r.text, 'text/html');
-        const link = [...doc.querySelectorAll('a[href]')].find(a => /^(目录|章节列表|查看目录|全部章节|章节目录|全部章节列表)$/.test((a.textContent || '').trim()));
-        if (link) {
-          const tocUrl = Engine.absUrl(r.url || url, link.getAttribute('href'));
-          const r2 = await mo.net({ url: tocUrl, charset: 'auto' });
-          if (r2.ok) {
-            const d2 = Engine.detectPage(r2.text, r2.url || tocUrl);
-            if (d2.toc) {
-              d = Object.assign({}, d, {
-                toc: d2.toc,
-                content: d.content || d2.content,
-                comic: d2.comic || d.comic
-              });
-              // 目录页的地址才是这本书真正的入口
-              url = r2.url || tocUrl;
-            }
-          }
-        }
-      }
-    }
-
     if (!d.toc && !d.content) throw new Error('这个页面里没有找到目录或正文；如果是详情页，先点「目录」进去再加');
 
-    // 目录页/详情页里没有正文 → 抓第一章，把正文容器规则也嗅出来
-    if (!d.content && d.toc && d.toc.chapters.length) {
-      try {
-        const rc = await mo.net({ url: d.toc.chapters[0].url, charset: 'auto' });
-        if (rc.ok) {
-          const dc = Engine.detectPage(rc.text, rc.url || d.toc.chapters[0].url);
-          if (dc.content) d = Object.assign({}, d, { content: dc.content });
-          if (!d.comic && dc.comic) d = Object.assign({}, d, { comic: dc.comic });
-        }
-      } catch (e) { /* 抓不到就靠引擎的兜底抽取 */ }
-    }
-
     const name = (d.info.name || d.title || '未命名').replace(/[_-].*$/, '').trim().slice(0, 40) || '未命名';
-    const chapters = d.toc ? d.toc.chapters : [{ title: name + '（单页）', url }];
-    /* 有目录 = 按章读；没目录但有图 = 漫画单话。kind 影响阅读器的排版与提示 */
+    /* 有目录 = 按章读；没目录但有图 = 漫画，先顺着「下一话」把后面几话串起来 */
     const isComic = !d.toc && !!(d.comic && d.comic.count >= 2);
+    let chapters;
+    if (d.toc) chapters = d.toc.chapters;
+    else if (isComic) chapters = await expandComicChain(url, d);
+    else chapters = [{ title: name + '（单页）', url }];
     const book = {
       id: uid('W'), name, author: d.info.author || '佚名', kind: isComic ? 'comic' : 'web',
-      bookUrl: url, sourceName: isComic ? '网页抓取 · 漫画' : '网页抓取', intro: '',
-      cover: '', total: chapters.length,
+      bookUrl: url, sourceName: isComic ? '网页抓取 · 漫画' : '网页抓取',
+      intro: d.info.intro || '', cover: d.info.coverUrl || '', total: chapters.length,
       chapters,
       webRule: {
         toc: d.toc ? d.toc.rule : null,
@@ -1719,8 +2465,15 @@
     });
   }
 
-  function renderSources() {
-    const v = $('#view-sources');
+  function renderSources(host) {
+    /* 书源页现在长在「扩展」里：只有当前真的停在书源页时才重画，
+       否则（比如在设置页改了书源）不要往隐藏容器里塞内容 */
+    if (!host) {
+      if (!(S.view === 'ext' && S.ext === 'sources')) return;
+      host = $('#ext-body');
+    }
+    const v = host;
+    if (!v) return;
     const st = S.state;
     const onCount = st.sources.filter(s => s.enabled).length;
     const groups = [...new Set(st.sources.map(s => s.group || '未分组'))].sort();
@@ -1861,7 +2614,7 @@
       el.disabled = true; el.textContent = '测试中';
       try {
         const t0 = performance.now();
-        const r = await withTimeout(Engine.search(mo.net, s, '我的'), 10000);
+        const r = await withTimeout(Engine.search(netGet, s, '我的'), 10000);
         s.lastTest = Date.now(); s.lastLatency = Math.round(performance.now() - t0); s.lastCount = r.length; s.lastError = '';
         toast(r.length ? `「${s.name}」可用 · 搜到 ${r.length} 条` : `「${s.name}」能连通，但没搜到结果（检查搜索规则）`);
       } catch (e) {
@@ -2217,37 +2970,16 @@
     };
   }
 
-  /* ---------------- 书签 ---------------- */
-  function renderBookmarks() {
-    const v = $('#view-bookmarks');
-    const list = [...S.state.bookmarks].sort((a, b) => b.at - a.at);
-    v.innerHTML = `<div class="page-head"><h1>书签</h1><span class="sub">${list.length} 条</span></div>
-      <div class="list">${list.length ? list.map(b => `
-        <div class="row-card">
-          <div class="ico">书</div>
-          <div class="body">
-            <div class="t">${esc(b.name)} <span class="chip">${esc(b.title || '')}</span></div>
-            <div class="s">${esc(b.text || '')}</div>
-            <div class="s">${fmtWhen(b.at)}</div>
-          </div>
-          <div class="act">
-            <button class="btn sm" data-jump="${b.id}">跳转</button>
-            <button class="btn sm danger" data-rmbm="${b.id}">删除</button>
-          </div>
-        </div>`).join('') : `<div class="empty">阅读时点顶栏的书签图标即可添加。<br>书签会记下章节和当时看到的位置。</div>`}</div>`;
-    $$('[data-jump]').forEach(el => el.onclick = () => {
-      const bm = S.state.bookmarks.find(x => x.id === el.dataset.jump);
-      openReader(bm.bookId, bm.ci, bm.pct);
-    });
-    $$('[data-rmbm]').forEach(el => el.onclick = () => {
-      S.state.bookmarks = S.state.bookmarks.filter(x => x.id !== el.dataset.rmbm);
-      save(true); renderBookmarks(); toast('已删除书签');
-    });
-  }
+  /* 书签不再是独立页面：它按书归属，放在阅读器的目录面板里（见 buildBookmarks） */
 
-  /* ---------------- 历史 ---------------- */
-  function renderHistory() {
-    const v = $('#view-history');
+  /* ---------------- 阅读历史 ---------------- */
+  function renderHistory(host) {
+    if (!host) {
+      if (!(S.view === 'ext' && S.ext === 'history')) return;
+      host = $('#ext-body');
+    }
+    const v = host;
+    if (!v) return;
     const list = S.state.history;
     const groups = {};
     list.forEach(h => { const k = dayKey(new Date(h.at)); (groups[k] = groups[k] || []).push(h); });
@@ -2265,7 +2997,7 @@
       </div>`;
     $$('[data-hjump]').forEach(el => el.onclick = () => {
       const h = S.state.history.find(x => x.id === el.dataset.hjump);
-      openReader(h.bookId, h.ci);
+      openReader(h.bookId, h.ci, null, h.title);
     });
     const c = $('#clear-hist');
     if (c) c.onclick = () => {
@@ -2274,9 +3006,14 @@
     };
   }
 
-  /* ---------------- 统计 ---------------- */
-  function renderStats() {
-    const v = $('#view-stats');
+  /* ---------------- 阅读统计 ---------------- */
+  function renderStats(host) {
+    if (!host) {
+      if (!(S.view === 'ext' && S.ext === 'stats')) return;
+      host = $('#ext-body');
+    }
+    const v = host;
+    if (!v) return;
     const stats = S.state.stats || {};
     const today = stats[dayKey()] || { sec: 0, chars: 0 };
     const week = [];
@@ -2316,13 +3053,67 @@
       </div>`;
   }
 
-  /* ---------------- 设置 ---------------- */
+  /* ---------------- 设置 ----------------
+   * 设置项越加越多（阅读、朗读、书架、搜索、备份、同步、关于），以前一页铺到底，
+   * 手机上要往下划十几屏才找得到「关于」。现在和「扩展」一样做两级：进设置先看
+   * 一屏模块卡片（右边挂当前状态），点进去只看那一组开关。
+   * 卡片仍然一次性渲染、事件一次性绑好，子页只是把别的卡片 hidden 掉，
+   * 所以来回切不会丢监听，改动也照旧即时生效。 */
+  const SET = [
+    {
+      k: 'read', name: '阅读', desc: '字号 · 行距 · 字体 · 翻页',
+      icon: '<path d="M4 5.6h6.4a2 2 0 0 1 2 2V19a1.9 1.9 0 0 0-1.9-1.9H4z"/><path d="M20 5.6h-6.4a2 2 0 0 0-2 2V19a1.9 1.9 0 0 1 1.9-1.9H20z"/>',
+      stat: () => { const s = S.state.settings; return `${s.fontSize}px · ${s.lineHeight.toFixed(1)} 行距`; }
+    },
+    {
+      k: 'tts', name: '朗读', desc: '音色 · 语速 · 自动下一章',
+      icon: '<path d="M4 9.6h3l4.4-3.5v11.8L7 14.4H4z"/><path d="M16 8.7a4.7 4.7 0 0 1 0 6.6"/><path d="M18.6 6.1a8.2 8.2 0 0 1 0 11.8"/>',
+      stat: () => S.state.settings.tts.autoNext ? '自动下一章' : '读完停下'
+    },
+    {
+      k: 'shelf', name: '书架', desc: '排序方式 · 封面大小',
+      icon: '<path d="M4 19h16"/><path d="M6.4 19V7.6a1.6 1.6 0 0 1 1.6-1.6h.5a1.6 1.6 0 0 1 1.6 1.6V19"/><path d="M10.6 19V6.8l3.8-1.2V19"/><path d="M14.4 19V8.6l3.9-1.2V19"/>',
+      stat: () => (SHELF_SORTS.find(o => o.k === shelfSortKey()) || SHELF_SORTS[0]).name
+    },
+    {
+      k: 'search', name: '搜索与网络', desc: '并发 · 书源数 · 代理',
+      icon: '<circle cx="11" cy="11" r="6.4"/><path d="M15.8 15.8L20 20"/>',
+      stat: () => `${S.state.settings.maxConcurrent || 2} 并发 · 搜 ${S.state.settings.searchLimit || 40} 源`
+    },
+    {
+      k: 'data', name: '数据与备份', desc: '目录 · 缓存 · 备份恢复',
+      icon: '<ellipse cx="12" cy="6.2" rx="7" ry="2.9"/><path d="M5 6.2v5.8c0 1.6 3.1 2.9 7 2.9s7-1.3 7-2.9V6.2"/><path d="M5 12v5.8c0 1.6 3.1 2.9 7 2.9s7-1.3 7-2.9V12"/>',
+      stat: () => S.info.platform === 'web' ? '浏览器存储' : (onDeviceStore() ? '设备目录' : '本机目录')
+    },
+    {
+      k: 'dav', name: '云端同步', desc: '坚果云 / WebDAV 备份',
+      icon: '<path d="M7.4 18a4 4 0 0 1-.5-7.96A5 5 0 0 1 16.7 8.6 3.7 3.7 0 0 1 17 18z"/>',
+      stat: () => {
+        const w = S.state.settings.webdav;
+        if (!(w.url && w.user && w.pass)) return '未配置';
+        return w.enabled ? (w.lastBackupAt ? '上次 ' + fmtWhen(w.lastBackupAt) : '已配置') : '已配置 · 未启用';
+      }
+    },
+    {
+      k: 'system', name: '系统', desc: IS_ANDROID ? '触屏手势 · 窗口行为' : '窗口行为 · 快捷键',
+      icon: '<path d="M4 7.2h9M17.6 7.2H20M4 16.8h3.4M11.8 16.8H20"/><circle cx="15.2" cy="7.2" r="2.1"/><circle cx="9.4" cy="16.8" r="2.1"/>',
+      stat: () => IS_ANDROID ? '触屏操作' : (S.state.settings.closeToTray ? '× 收进托盘' : '× 直接退出')
+    },
+    {
+      k: 'about', name: '关于', desc: '版本 · 开源地址 · 联系作者',
+      icon: '<circle cx="12" cy="12" r="8.2"/><path d="M12 11.2V17M12 7.6h.01"/>',
+      stat: () => 'v' + S.info.version
+    }
+  ];
+  const setSecName = () => (SET.find(e => e.k === S.set) || {}).name || '设置';
+
   function renderSettings() {
     const v = $('#view-settings');
     const s = S.state.settings;
+    const wm = widthMode(s);
     v.innerHTML = `<div class="page-head"><h1>设置</h1><span class="sub">改动即时生效</span></div>
       <div class="set-wrap">
-        <div class="card">
+        <div class="card" data-sec="read">
           <h3>阅读</h3>
           <div class="row"><div class="rl">默认字号</div>
             <input type="range" id="s-fs" min="15" max="30" value="${s.fontSize}" /><span class="rv" id="s-fs-v">${s.fontSize}px</span></div>
@@ -2336,9 +3127,14 @@
           <div class="row"><div class="rl">翻页方式</div>
             <div class="seg" id="s-mode"><button data-v="scroll" class="${s.pageMode === 'scroll' ? 'on' : ''}">滚动</button>
             <button data-v="paged" class="${s.pageMode === 'paged' ? 'on' : ''}">翻页</button></div></div>
+          <div class="row"><div class="rl">展示宽度<small>舒适居中 / 宽幅 / 左右铺满，滚动与翻页都生效</small></div>
+            <div class="seg" id="s-width">${WIDTH_MODES.map(k =>
+              `<button data-v="${k}" class="${wm === k ? 'on' : ''}">${WIDTH_LABELS[k]}</button>`).join('')}</div></div>
+          <div class="row"><div class="rl">阅读时自动预取下一章<small>翻到章尾直接接上，弱网时少等一会儿</small></div>
+            <div class="switch ${s.autoCacheNext ? 'on' : ''}" data-set="autoCacheNext"><i></i></div></div>
         </div>
 
-        <div class="card">
+        <div class="card" data-sec="tts">
           <h3>朗读 <span class="chip">${IS_ANDROID ? '系统语音' : OS_NAME() + ' 系统语音'}</span></h3>
           <div class="row"><div class="rl">音色 / 语速 / 音调<small id="tts-cur">${esc(ttsCurrentLabel())}</small></div>
             <button class="btn sm" id="s-tts">设置</button></div>
@@ -2348,29 +3144,35 @@
             <button class="btn sm" id="s-tts-test">播放</button></div>
         </div>
 
-        <div class="card">
-          <h3>系统</h3>
-          ${IS_ANDROID ? '' : `<div class="row"><div class="rl">关闭窗口时最小化到托盘<small>开启后点 × 不会退出程序</small></div>
-            <div class="switch ${s.closeToTray ? 'on' : ''}" data-set="closeToTray"><i></i></div></div>`}
-          <div class="row"><div class="rl">搜索并发数<small>同时请求的书源数量，过大容易被限流</small></div>
-            <div class="seg" id="s-conc">${[1, 2, 3, 4, 6].map(n => `<button data-v="${n}" class="${s.maxConcurrent === n ? 'on' : ''}">${n}</button>`).join('')}</div></div>
-          <div class="row"><div class="rl">每次搜索的书源数<small>书源太多（比如几千个）时只搜一部分，优先书架用到的</small></div>
-            <div class="seg" id="s-slimit">${[20, 40, 80, 200].map(n => `<button data-v="${n}" class="${(s.searchLimit || 40) === n ? 'on' : ''}">${n}</button>`).join('')}</div></div>
-          <div class="row"><div class="rl">阅读时自动预取下一章</div>
-            <div class="switch ${s.autoCacheNext ? 'on' : ''}" data-set="autoCacheNext"><i></i></div></div>
+        <div class="card" data-sec="shelf">
+          <h3>书架</h3>
           <div class="row"><div class="rl">书架排序<small>也可以直接在书架右上角切换</small></div>
             <select class="w-engine" id="s-shelf-sort">${SHELF_SORTS.map(o => `<option value="${o.k}" ${shelfSortKey() === o.k ? 'selected' : ''}>${o.name}</option>`).join('')}</select></div>
           <div class="row"><div class="rl">封面大小<small>书架上一本书占多大</small></div>
             <div class="seg" id="s-shelf-size">${SHELF_SIZES.map(o => `<button data-v="${o.k}" class="${shelfSizeKey() === o.k ? 'on' : ''}">${o.name}</button>`).join('')}</div></div>
+        </div>
+
+        <div class="card" data-sec="search">
+          <h3>搜索与网络</h3>
+          <div class="row"><div class="rl">搜索并发数<small>同时请求的书源数量，过大容易被限流</small></div>
+            <div class="seg" id="s-conc">${[1, 2, 3, 4, 6].map(n => `<button data-v="${n}" class="${s.maxConcurrent === n ? 'on' : ''}">${n}</button>`).join('')}</div></div>
+          <div class="row"><div class="rl">每次搜索的书源数<small>书源太多（比如几千个）时只搜一部分，优先书架用到的</small></div>
+            <div class="seg" id="s-slimit">${[20, 40, 80, 200].map(n => `<button data-v="${n}" class="${(s.searchLimit || 40) === n ? 'on' : ''}">${n}</button>`).join('')}</div></div>
           <div class="row"><div class="rl">换源时搜索的书源数<small>越多越容易找到同名书，但更慢；书源上千时会自动提高到 48</small></div>
             <div class="seg" id="s-swlimit">${[24, 48, 96].map(n => `<button data-v="${n}" class="${([24, 48, 96].includes(s.switchLimit) ? s.switchLimit : 24) === n ? 'on' : ''}">${n}</button>`).join('')}</div></div>
-          <div class="row"><div class="rl">数据目录<small>${esc(onDeviceStore() ? (S.info.dataRoot || S.info.paths.root) : S.info.paths.root)}</small></div>
-            ${IS_ANDROID ? '' : '<button class="link" id="open-dir">打开</button>'}</div>
           ${S.info.platform === 'web' ? `<div class="row"><div class="rl">书源代理地址<small>网页版默认不发起任何网络请求（数据不出设备）。填入你自部署的代理服务后可用在线书源与搜书；留空只能读本地书</small></div>
             <input class="inp" id="web-proxy" value="${esc((() => { try { const v = localStorage.getItem('moread.proxy'); if (v) return v; const m = document.querySelector('meta[name="moread-proxy"]'); return m && m.content ? new URL(m.content, location.href).href : ''; } catch (e) { return ''; } })())}" placeholder="https://你的代理地址/?url=" spellcheck="false" /></div>` : ''}
         </div>
 
-        <div class="card">
+        <div class="card" data-sec="data">
+          <h3>数据与缓存</h3>
+          <div class="row"><div class="rl">数据目录<small>${esc(onDeviceStore() ? (S.info.dataRoot || S.info.paths.root) : S.info.paths.root)}</small></div>
+            ${IS_ANDROID ? '' : '<button class="link" id="open-dir">打开</button>'}</div>
+          <div class="row"><div class="rl">缓存占用<small id="cache-size">计算中…</small></div>
+            <button class="btn sm" id="clear-cache">清理</button></div>
+        </div>
+
+        <div class="card" data-sec="data">
           <h3>备份与恢复 <span class="chip">含 Legado 格式</span></h3>
           ${S.info.platform === 'web' ? `<div class="web-note">${onDeviceStore()
             ? '书、书源、阅读进度都保存在这台机器上（' + esc(S.info.dataRoot || '服务器') + '），'
@@ -2383,11 +3185,9 @@
             <button class="btn sm" id="bk-zip-full">完整导出</button></div>
           <div class="row"><div class="rl">从备份恢复<small>墨读 zip、原版「阅读」备份 zip、或手机导出的备份 JSON（含 bookSource / bookshelf 都行，文件名不限）；书架、书源、书签一起恢复</small></div>
             <button class="btn sm" id="bk-restore">选择文件</button></div>
-          <div class="row"><div class="rl">缓存占用<small id="cache-size">计算中…</small></div>
-            <button class="btn sm" id="clear-cache">清理</button></div>
         </div>
 
-        <div class="card span2">
+        <div class="card" data-sec="dav">
           <h3>坚果云同步 <span class="chip ${(s.webdav.url && s.webdav.user && s.webdav.pass) ? 'ok' : ''}" id="dav-state">${(s.webdav.url && s.webdav.user && s.webdav.pass) ? '已配置' : '未配置'}</span></h3>
           <div class="row"><div class="rl">启用 WebDAV 同步<small>坚果云 / Nextcloud / 群晖 等标准 WebDAV 都能用</small></div>
             <div class="switch ${s.webdav.enabled ? 'on' : ''}" id="dav-enabled"><i></i></div></div>
@@ -2420,13 +3220,15 @@
           <div class="dav-list" id="dav-list"><div class="hint">点「刷新」读取云端列表</div></div>
         </div>
 
-        <div class="card">
+        <div class="card" data-sec="system">
           ${IS_ANDROID ? `<h3>触屏操作</h3>
           <div class="row"><div class="rl">进入书籍<small>全屏沉浸：顶栏底栏自动藏起，点屏幕中间唤出，几秒不碰自动再收</small></div></div>
           <div class="row"><div class="rl">轻点屏幕左右两侧<small>上一页 / 下一页，只在「翻页」模式下生效</small></div></div>
           <div class="row"><div class="rl">左右滑动<small>翻页；「滚动」模式下滑动即正常滚动正文</small></div></div>
           <div class="row"><div class="rl">长按书架封面<small>弹出「换源 / 删除」菜单</small></div></div>
-          <div class="row"><div class="rl">长按顶栏 1.2 秒<small>打开自检：桥、存储、联网、WebView 版本逐项列出</small></div></div>` : `<h3>快捷键</h3>
+          <div class="row"><div class="rl">长按顶栏 1.2 秒<small>打开自检：桥、存储、联网、WebView 版本逐项列出</small></div></div>` : `<h3>窗口与快捷键</h3>
+          <div class="row"><div class="rl">关闭窗口时最小化到托盘<small>开启后点 × 不会退出程序</small></div>
+            <div class="switch ${s.closeToTray ? 'on' : ''}" data-set="closeToTray"><i></i></div></div>
           <div class="row"><div class="rl">打开搜索</div><span><span class="kbd">Ctrl</span> + <span class="kbd">F</span></span></div>
           <div class="row"><div class="rl">导入本地书</div><span><span class="kbd">Ctrl</span> + <span class="kbd">O</span></span></div>
           <div class="row"><div class="rl">上一章 / 下一章</div><span><span class="kbd">←</span> <span class="kbd">→</span></span></div>
@@ -2436,18 +3238,62 @@
           <div class="row"><div class="rl">退出阅读</div><span class="kbd">Esc</span></div>`}
         </div>
 
-        <div class="card" style="grid-column:1/-1">
+        <div class="card" data-sec="about">
           <h3>关于</h3>
-          <div class="row"><div class="rl">关于墨读<small>版本信息 · 开源地址 · 公众号</small></div>
+          <div class="row"><div class="rl">关于墨读<small>版本信息 · 开源地址 · 公众号 · 抖音</small></div>
             <button class="btn sm" id="open-about">查看</button></div>
           <div class="row"><div class="rl">版本<small>${IS_ANDROID ? `墨读 ${esc(S.info.version)} · Android` : (S.info.platform === 'web' ? `墨读 ${esc(S.info.version)} · 网页版` : (S.info.platform === 'ios' || S.info.platform === 'harmony') ? `墨读 ${esc(S.info.version)} · ${OS_NAME()}` : `墨读 ${esc(S.info.version)} · Electron ${esc(S.info.electron)} · Node ${esc(S.info.node)}`)}</small></div>
             <span class="rv">${IS_ANDROID ? '数据只存本机' : (S.info.portable ? '便携模式 · 数据在程序目录' : '数据只存本地')}</span></div>
+          <div class="row"><div class="rl">检查更新<small id="upd-note">从 Gitee 与 GitHub 的 release 读取最新版本</small></div>
+            <button class="btn sm" id="upd-check">检查</button></div>
           <div class="row"><div class="rl">数据位置<small>${esc(S.info.paths.root)}</small></div>
             ${IS_ANDROID ? '' : '<button class="link" id="open-dir2">打开</button>'}</div>
           <div class="row"><div class="rl">书源格式<small>兼容 Legado(阅读) bookSource JSON 的常用字段；xpath/复杂 JS 规则可能不生效</small></div></div>
           <div class="row"><div class="rl">备份格式<small>导出的 zip 内同时含 bookSource.json / bookshelf.json 等原版字段，原版「阅读」可直接导入</small></div></div>
         </div>
       </div>`;
+
+    /* ---- 一级：模块菜单 ---- */
+    if (!S.set) {
+      const wrap = v.querySelector('.set-wrap');
+      if (wrap) wrap.style.display = 'none';
+      const grid = document.createElement('div');
+      grid.className = 'ext-grid set-menu';
+      grid.innerHTML = SET.map(e => `<button class="ext-card" data-sec-go="${e.k}">
+          <span class="ext-ico"><svg viewBox="0 0 24 24">${e.icon}</svg></span>
+          <span class="ext-info"><b>${e.name}</b><i>${e.desc}</i></span>
+          <span class="ext-stat">${esc(e.stat())}</span>
+          <svg class="set-chev" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg>
+        </button>`).join('');
+      v.appendChild(grid);
+      $$('#view-settings [data-sec-go]').forEach(b => b.onclick = () => {
+        S.set = b.dataset.secGo;
+        const t = $('#tb-title'); if (t) t.textContent = setSecName();
+        renderSettings();
+      });
+      return;
+    }
+
+    /* ---- 二级：只留这一组卡片 ---- */
+    const sec = SET.find(e => e.k === S.set) || SET[0];
+    S.set = sec.k;
+    const wrap = v.querySelector('.set-wrap');
+    if (wrap) wrap.classList.add('one');
+    $$('#view-settings .card').forEach(c => { c.hidden = c.dataset.sec !== sec.k; });
+    const h1 = v.querySelector('.page-head h1');
+    if (h1) h1.textContent = sec.name;
+    const subEl = v.querySelector('.page-head .sub');
+    if (subEl) subEl.textContent = sec.desc;
+    const back = document.createElement('button');
+    back.className = 'ext-back';
+    back.innerHTML = '<svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>设置';
+    back.onclick = () => {
+      S.set = null;
+      const t = $('#tb-title'); if (t) t.textContent = '设置';
+      renderSettings();
+    };
+    const head = v.querySelector('.page-head');
+    if (head) head.insertBefore(back, head.firstChild);
 
     $('#s-fs').oninput = e => {
       s.fontSize = +e.target.value; $('#s-fs-v').textContent = s.fontSize + 'px'; applyReaderStyle(); save();
@@ -2466,6 +3312,12 @@
     $$('#s-mode button').forEach(b => b.onclick = () => {
       $$('#s-mode button').forEach(x => x.classList.remove('on'));
       b.classList.add('on'); s.pageMode = b.dataset.v; save();
+      if (R.book) renderChapter();
+    });
+    $$('#s-width button').forEach(b => b.onclick = () => {
+      $$('#s-width button').forEach(x => x.classList.remove('on'));
+      b.classList.add('on'); s.widthMode = b.dataset.v;
+      applyReaderStyle(); save();
       if (R.book) renderChapter();
     });
     $$('#s-conc button').forEach(b => b.onclick = () => {
@@ -2489,7 +3341,7 @@
       $$('#s-swlimit button').forEach(x => x.classList.remove('on'));
       b.classList.add('on'); s.switchLimit = +b.dataset.v; save();
     });
-    $$('[data-set]').forEach(el => el.onclick = () => {
+    $$('#view-settings [data-set]').forEach(el => el.onclick = () => {
       const k = el.dataset.set;
       s[k] = !s[k]; el.classList.toggle('on', s[k]); save(true);
     });
@@ -2497,6 +3349,7 @@
     if ($('#open-dir')) $('#open-dir').onclick = () => mo.openDir && mo.openDir();
     if ($('#open-dir2')) $('#open-dir2').onclick = () => mo.openDir && mo.openDir();
     if ($('#open-about')) $('#open-about').onclick = aboutPanel;
+    if ($('#upd-check')) $('#upd-check').onclick = () => runUpdateUI($('#upd-check'), $('#upd-note'));
     /* 网页版：书源代理地址（存 localStorage，由浏览器桥的 http 层读取） */
     if ($('#web-proxy')) $('#web-proxy').onchange = () => {
       try { localStorage.setItem('moread.proxy', $('#web-proxy').value.trim()); } catch (e) { }
@@ -2504,10 +3357,10 @@
     };
     $('#s-tts').onclick = () => ttsPanel();
     $('#s-tts-test').onclick = () => {
-      const v = ttsOrderedVoices().find(x => x.voiceURI === ttsCfg().voiceURI) || ttsOrderedVoices()[0];
+      const v2 = ttsOrderedVoices().find(x => x.voiceURI === ttsCfg().voiceURI) || ttsOrderedVoices()[0];
       const u = new SpeechSynthesisUtterance('这是墨读的朗读试听，语速和音色可以随时调整。');
-      if (v) u.voice = v;
-      u.lang = (v && v.lang) || 'zh-CN';
+      if (v2) u.voice = v2;
+      u.lang = (v2 && v2.lang) || 'zh-CN';
       u.rate = clamp(Number(ttsCfg().rate) || 1, .5, 2);
       window.speechSynthesis.cancel();
       window.speechSynthesis.speak(u);
@@ -2538,9 +3391,10 @@
     $('#dav-refresh').onclick = () => davLoadList();
     $('#dav-up-src').onclick = davUploadSources;
     $('#dav-down-src').onclick = davDownloadSources;
-    if (dav.enabled && dav.user && dav.pass) davLoadList();
+    /* 进了同步页才去读云端列表，别的模块不用为一屏看不到的列表掏网络 */
+    if (sec.k === 'dav' && dav.enabled && dav.user && dav.pass) davLoadList();
 
-    updateCacheSize();
+    if (sec.k === 'data') updateCacheSize();
   }
 
   /* ---------------- 备份 zip / Legado 恢复 ---------------- */
@@ -2630,7 +3484,11 @@
         || st.books.find(b => b.name === raw.name && b.author === raw.author)
         || st.books.find(b => b.name === raw.name);
       if (exist) {
-        if (!exist.chapters || !exist.chapters.length) exist.total = raw.total || exist.total;
+        if (!exist.chapters || !exist.chapters.length) {
+          exist.total = raw.total || exist.total;
+          /* 老记录里没有目录页地址时用备份里的补上 —— 这一项决定能不能抓全目录 */
+          if (!exist.tocUrl && raw.tocUrl) exist.tocUrl = raw.tocUrl;
+        }
         exist.updatedAt = Date.now();
         /* 重新导入同一份备份时顺手把以前绑错的书源纠正回来；
            用户手工换过源的书不动，尊重他的选择。 */
@@ -2641,7 +3499,10 @@
         updated++;
         const p = st.progress[exist.id] || {};
         if ((raw.durChapterIndex || 0) >= (p.ci || 0)) {
-          st.progress[exist.id] = { ci: raw.durChapterIndex || 0, title: raw.durChapterTitle || p.title || '', pct: 0, at: raw.durChapterTime || Date.now() };
+          st.progress[exist.id] = {
+            ci: raw.durChapterIndex || 0, title: raw.durChapterTitle || p.title || '',
+            pos: raw.durChapterPos || 0, pct: 0, at: raw.durChapterTime || Date.now()
+          };
         }
         continue;
       }
@@ -2652,11 +3513,24 @@
         /* 记下备份里的原始书源：换源时把它排在最前，源被改名/重建也能找回来 */
         origin: raw.origin || '', originRaw: raw.originRaw || '', originName: raw.originName || '',
         bookUrl: raw.bookUrl, intro: raw.intro || '', cover: raw.cover || '',
+        /* 目录页地址（原版 book.tocUrl）：书地址常常只是详情/下载页，目录得靠它 */
+        tocUrl: raw.tocUrl || '',
         total: raw.total || 0, chapters: [], groupId: raw.groupName ? ensureGroup(raw.groupName) : 'g_default',
+        /* 备份里记的总章数单独存一份：抓回来的目录明显少于它，就说明抓的是「最新章节」 */
+        expectTotal: raw.total || 0,
+        /* 备份里的其余元数据：只做展示/排序，不影响阅读 */
+        latestChapterTitle: raw.latestChapterTitle || '', latestChapterTime: raw.latestChapterTime || 0,
+        lastCheckTime: raw.lastCheckTime || 0, wordCount: raw.wordCount || '',
+        tags: raw.kind || '', bookType: raw.bookType || 0, canUpdate: raw.canUpdate !== false,
+        readConfig: raw.readConfig || null, variable: raw.variable || '',
+        backupOrder: raw.order || 0,
         createdAt: Date.now(), updatedAt: Date.now()
       });
       if (raw.durChapterIndex) {
-        st.progress[id] = { ci: raw.durChapterIndex, title: raw.durChapterTitle || '', pct: 0, at: raw.durChapterTime || Date.now() };
+        st.progress[id] = {
+          ci: raw.durChapterIndex, title: raw.durChapterTitle || '',
+          pos: raw.durChapterPos || 0, pct: 0, at: raw.durChapterTime || Date.now()
+        };
       }
       added++;
     }
@@ -2905,12 +3779,24 @@
     pages: [[]], page: 0, tts: false, ttsIdx: 0, timer: null, saveT: null, chars: 0,
     /* 连续滚动缓冲区（滚动模式）：buf=已接上的章节号，bufTail=最后一章，
        bufLock=正在取下一章，bufFail=取失败的章节与时间；lastWithin=本章内进度 */
-    buf: null, bufTail: -1, bufLock: false, bufFail: {}, lastWithin: null, loadSeq: 0
+    buf: null, bufTail: -1, bufLock: false, bufFail: {}, lastWithin: null, loadSeq: 0,
+    /* 目录面板当前页签：toc=目录，bm=书签（书签按书归属，只在书里看） */
+    tocTab: 'toc'
   };
+
+  /* 展示宽度只认三档，老存档没有 widthMode 时按原来的「舒适」居中窄栏处理 */
+  const WIDTH_MODES = ['comfort', 'wide', 'fill'];
+  const WIDTH_LABELS = { comfort: '舒适', wide: '宽幅', fill: '铺满' };
+  function widthMode(s) {
+    return WIDTH_MODES.indexOf(s && s.widthMode) >= 0 ? s.widthMode : 'comfort';
+  }
 
   function applySettings() {
     const s = S.state.settings;
     $('#reader').dataset.theme = s.theme;
+    /* 进书时只调了 applySettings，宽度状态必须在这里也落一次，
+       否则新开的书会沿用上一次的 data-width */
+    $('#reader').dataset.width = widthMode(s);
     $$('#r-swatches .sw').forEach(el => el.classList.toggle('on', el.dataset.t === s.theme));
     $('#r-fs-num').textContent = s.fontSize;
     applyShelfPrefs();
@@ -2927,13 +3813,21 @@
     const s = S.state.settings;
     const page = $('#r-page');
     if (!page) return;
+    const wm = widthMode(s);
     page.style.setProperty('--r-fs', s.fontSize + 'px');
     page.style.setProperty('--r-lh', s.lineHeight);
     page.style.setProperty('--para-gap', paraGapEm(s) + 'em');
-    /* 分页模式一行最多约 58 字：字号变大时书页跟着变宽，超宽屏也不会拉成一条长行 */
-    page.style.setProperty('--page-max', Math.round(s.fontSize * 58) + 'px');
+    /* 分页模式一行字数跟着展示宽度走：舒适 58 字（原样）、宽幅 76 字；
+       「铺满」由 CSS 直接取消上限，不靠这里的大数值兜着。 */
+    page.style.setProperty('--page-max', Math.round(s.fontSize * (wm === 'wide' ? 76 : 58)) + 'px');
     page.classList.toggle('nofamily', s.fontFamily !== 'serif');
     $('#reader').classList.toggle('mode-paged', s.pageMode === 'paged');
+    $('#reader').dataset.width = wm;
+    const wb = $('#r-width');
+    if (wb) {
+      wb.classList.toggle('on', wm !== 'comfort');
+      wb.title = `展示宽度：${WIDTH_LABELS[wm]}（点击切换）`;
+    }
     $('#r-fs-num').textContent = s.fontSize;
     /* 分页时底栏翻的是页，不是章 —— 文案跟着模式走，免得以为一下跳一章 */
     const prev = $('#r-prev'), next = $('#r-next');
@@ -2965,31 +3859,50 @@
     /* 目录面板只清列表内容，不能整块 innerHTML='' —— #toc-list / #toc-count
        是它的子元素，清掉之后 buildToc() 会拿不到节点 */
     const tocList = $('#toc-list'); if (tocList) tocList.innerHTML = '';
+    const bmList = $('#bm-list'); if (bmList) bmList.innerHTML = '';
+    const bmN = $('#bm-tab-n'); if (bmN) bmN.textContent = '';
     const tocCount = $('#toc-count'); if (tocCount) tocCount.textContent = '';
     $('#r-toc-panel').classList.remove('open');
     $('#toc-mask').classList.remove('on');
   }
 
-  async function openReader(bookId, ci, pct) {
+  async function openReader(bookId, ci, pct, title) {
     const b = getBook(bookId);
     if (!b) return;
     /* 「继续阅读」以前不带 ci，进书永远从第 1 章开始，备份里的进度等于白记。
        没显式指定章节就接上次读到的地方。 */
     const saved = progressOf(b.id) || {};
-    const startCi = ci == null ? (saved.ci || 0) : ci;
+    let startCi = ci == null ? (saved.ci || 0) : ci;
+    /* 书签 / 历史里存的同样是「相对旧目录」的索引：目录一变就指到别的章了，
+       有书名+章节名就按标题找回来。 */
+    const wantTitle = title || (ci == null ? saved.title : '');
+    if (b.chapters && b.chapters.length && wantTitle) {
+      const k = matchChapterIndex(b.chapters, wantTitle, startCi, 0);
+      if (k >= 0) startCi = k;
+    }
     resetReader();                     // 先跟上一本彻底断开
     R.book = b;
     R.chapters = b.chapters || [];
     R.ci = clamp(startCi, 0, Math.max(0, (b.total || 1) - 1));
     R.page = 0;
+    /* 目录面板回到「目录」页签，并把书签页签上的数量按这本书刷一遍 */
+    R.tocTab = 'toc';
+    $$('#toc-tabs button').forEach(el => el.classList.toggle('on', el.dataset.tab === 'toc'));
+    const tl = $('#toc-list'), bl = $('#bm-list');
+    if (tl) tl.hidden = false;
+    if (bl) bl.hidden = true;
+    {
+      const n = S.state.bookmarks.filter(x => x.bookId === b.id).length;
+      const tabN = $('#bm-tab-n');
+      if (tabN) tabN.textContent = n ? ` ${n}` : '';
+    }
     buildToc();                        // 目录同步换成这本，别留着上一本的章节
     $('#reader').classList.add('open');
     /* 手机进书即沉浸：顶/底栏滑出屏幕，点中间唤出（几秒不用自动再藏） */
     if (isAndroidApp()) $('#reader').classList.add('bars-off');
     $('#r-switch').style.display = b.kind === 'local' ? 'none' : '';
     applySettings();
-    $('#r-toc-panel').classList.remove('open');
-    $('#toc-mask').classList.remove('on');
+    closeTocPanel();
     startReadingTimer();
     await loadChapter(R.ci, 0, pct);
   }
@@ -3006,7 +3919,8 @@
     }
     resetReader();
     $('#reader').classList.remove('open', 'bars-off');
-    if (mo.win.isFull) mo.win.fullscreen();
+    /* 只在真的处于全屏时退出；普通窗口（包括手动缩放过的）保持原尺寸回书架 */
+    if (fullscreenState) toggleFullscreen();
     save(true);
     /* 无论从哪个视图（搜索/书签/历史）进的阅读器，返回都回到书架 */
     if (S.view !== 'shelf') setView('shelf'); else renderShelf();
@@ -3026,10 +3940,14 @@
    *  只在目录明显变大时替换，并按标题把当前章对上，不打断阅读。 */
   async function fixShortToc(b, src) {
     try {
-      const curTitle = normChapTitle((b.chapters[R.ci] || {}).title || '');
-      const t = await withTimeout(Engine.getToc(mo.net, src, b.tocUrl || b.bookUrl), 30000);
+      const curTitle = (b.chapters[R.ci] || {}).title || '';
+      const t = await withTimeout(Engine.getToc(netGet, src, b.bookUrl, {
+        tocUrl: b.tocUrl && b.tocUrl !== b.bookUrl ? b.tocUrl : '',
+        expect: b.total || 0,
+        reverse: !!(b.readConfig && b.readConfig.reverseToc)
+      }), 45000);
       if (!t.chapters || t.chapters.length <= b.chapters.length) return;
-      const idx = curTitle ? t.chapters.findIndex(c => normChapTitle(c.title) === curTitle) : -1;
+      const idx = matchChapterIndex(t.chapters, curTitle, R.ci, b.chapters.length);
       b.chapters = t.chapters;
       b.total = t.chapters.length;
       if (t.tocUrl) b.tocUrl = t.tocUrl;
@@ -3074,11 +3992,25 @@
       } else {
         const src = srcForBook(b);
         if (!src) throw new Error('这个书源已被删除，可以点右上角「换源」换一个源继续读');
+        /* 老版本把详情页上那十几条「最新章节」当成了全部目录并缓存下来 ——
+           升级后第一次打开这类书时丢掉旧目录重抓一次，不用用户自己去点「更新目录」。 */
+        if (!b.tocFix2 && b.chapters && b.chapters.length && b.chapters.length < 25
+          && (b.origin || b.originRaw || b.tocUrl)) {
+          b.tocFix2 = true;
+          b.chapters = [];
+        }
         if (!b.chapters || !b.chapters.length) {
           loading.textContent = '获取目录…';
+          const expectTotal = b.expectTotal || b.total || 0;
           /* 30s 双保险：底层网络有自己的超时，但失效书源常走多级重定向/慢站，
              不兜一层的话「加载中…」能挂到天荒地老，看起来就像卡死 */
-          const toc = await withTimeout(Engine.getToc(mo.net, src, b.bookUrl), 30000);
+          const toc = await withTimeout(Engine.getToc(netGet, src, b.bookUrl, {
+            /* 备份里的目录页（原版 book.tocUrl）：书地址常常只是详情/下载页 */
+            tocUrl: b.tocUrl && b.tocUrl !== b.bookUrl ? b.tocUrl : '',
+            /* 备份里的总章数：抓回来明显偏少就说明抓的是「最新章节」，继续找 */
+            expect: expectTotal,
+            reverse: !!(b.readConfig && b.readConfig.reverseToc)
+          }), 45000);
           b.chapters = toc.chapters; b.total = toc.chapters.length;
           if (toc.tocUrl) b.tocUrl = toc.tocUrl;
           if (toc.info.name) b.name = toc.info.name;
@@ -3088,15 +4020,29 @@
           R.chapters = b.chapters;
           buildToc();
           if (!b.chapters.length) throw new Error('目录为空，检查书源的目录规则');
-          /* 备份里的阅读进度按原书源的章节数记，换源或站点改版后新目录可能短很多，
-             直接沿用旧 ci 就是「章节不存在」→ 一进书就是错误页。
-             先按备份记的章节标题定位，找不到就落到最后一章。 */
-          if (R.ci >= b.chapters.length) {
-            const p = progressOf(b.id) || {};
-            const want = normChapTitle(p.title || b.durChapterTitle || '');
-            let k = want ? b.chapters.findIndex(c => normChapTitle(c.title) === want) : -1;
-            if (k < 0) k = b.chapters.length - 1;
-            R.ci = clamp(k, 0, b.chapters.length - 1);
+          /* 阅读进度是按「原版那本书」的目录记的。站点改版、换源、或者目录从
+             「最新章节 12 条」变成完整目录之后，同一个索引指向的章节完全不同
+             （第59章 变成 第660章 就是这么来的）。所以只要标题对得上，就以标题为准。 */
+          const p = progressOf(b.id) || {};
+          const want = p.title || b.durChapterTitle || '';
+          const k = matchChapterIndex(b.chapters, want, R.ci, expectTotal || p.total || 0);
+          if (k >= 0) R.ci = k;
+          else if (R.ci >= b.chapters.length) {
+            /* 标题也对不上（站点把章节名改了）：按比例落位，至少不会从最后一章开始 */
+            const ratio = expectTotal ? R.ci / expectTotal : 0;
+            R.ci = ratio > 0 && ratio < 1 ? Math.round(ratio * (b.chapters.length - 1)) : b.chapters.length - 1;
+          }
+          R.ci = clamp(R.ci, 0, b.chapters.length - 1);
+          /* 上面可能把 R.ci 按标题挪了位置，目录高亮得跟着走一次，
+             否则目录里高亮的是「第60章」而正文是「第59章」 */
+          const on = document.querySelector(`#toc-list .toc-item[data-ci="${R.ci}"]`);
+          $$('#toc-list .toc-item.on').forEach(el => el.classList.remove('on'));
+          if (on) on.classList.add('on');
+          /* 站点自己只给了几十章（备份里却记着上千章）时说明它把完整目录藏了/删了，
+             读者在这里多半会以为「又抓错了」，直接告诉他可以换源 */
+          if (expectTotal && b.chapters.length < expectTotal * 0.6 && !b.tocShortWarned) {
+            b.tocShortWarned = true;
+            toast(`这个源只给了 ${b.chapters.length} 章（原书 ${expectTotal} 章），可以点「换源」换一个更全的源`, 7000);
           }
         }
         /* 目录只有十来章的在线书，多半当初只抓到「最新章节」：后台补一次完整目录 */
@@ -3112,8 +4058,11 @@
           paras = cached.text;
         } else {
           loading.textContent = '加载正文…';
-          const r = await withTimeout(Engine.getContent(mo.net, src, ch.url), 20000);
+          const r = await withTimeout(Engine.getContent(netGet, src, ch.url), 20000);
           paras = r.paras;
+          if (r.blocked) throw new Error('这个站要求人机验证（或本章是 VIP 章节），过一会儿再试，或换个源');
+          /* 站点把正文换成了加密 JSON 接口，书源规则又没解开 —— 别再显示一屏密文 */
+          if (r.fail === 'json') throw new Error('这个源的正文是加密接口（返回 JSON 密文），本机解不开。换一个源试试');
           if (!paras.length) throw new Error('正文为空，检查正文规则');
           /* 漫画章：先把图下回来再缓存，否则每次翻页都要重新下载，
              而且缓存里留下远程地址的话离线就全是白框 */
@@ -3169,7 +4118,7 @@
       const canSwitch = b.kind !== 'local';
       const fromBackup = !!(b.origin || b.originRaw);
       $('#r-page').innerHTML = `<div class="err">加载失败：${esc(msg)}<br>
-        <span style="font-size:12px;opacity:.7">${!canSwitch ? '检查「书源」里的规则，或重新导入这本书'
+        <span style="font-size:12px;opacity:.7">${!canSwitch ? '检查「扩展 → 书源」里的规则，或重新导入这本书'
           : fromBackup ? '这本书来自备份：备份只存书源地址和目录页，原站点可能已换域名或失效。先点「重试」，不行就「换源继续读」，备份原源会排在最前'
             : '这个书源可能已失效，先点「重试」再抓一次；还不行就换一个源继续读'}</span>
         <div class="err-act">
@@ -3192,7 +4141,7 @@
       if (hit) return;
       const ch = b.chapters[idx];
       if (!ch) return;
-      const r = await Engine.getContent(mo.net, src, ch.url);
+      const r = await Engine.getContent(netGet, src, ch.url);
       if (r.paras.length) await mo.cache.set(b.id, idx, { title: ch.title, text: r.paras });
     } catch (e) { /* 预取失败无所谓 */ }
   }
@@ -3212,7 +4161,7 @@
     if (cached && cached.text && cached.text.length) return { title: ch.title, paras: cached.text };
     const src = srcForBook(b);
     if (!src) throw new Error('书源已被删除，无法继续加载');
-    const r = await withTimeout(Engine.getContent(mo.net, src, ch.url), 30000);
+    const r = await withTimeout(Engine.getContent(netGet, src, ch.url), 30000);
     if (!r.paras.length) throw new Error('正文为空，检查正文规则');
     const paras = r.paras.some(isRemoteImg) ? await resolveImgs(r.paras, src) : r.paras;
     if (!paras.length) throw new Error('这一章的图片都下载失败了');
@@ -3254,7 +4203,7 @@
       sec.dataset.ci = idx;
       sec.dataset.title = title;
       sec.dataset.chars = paras.reduce((n, p) => n + (isImgPara(p) ? 0 : p.length), 0);
-      sec.innerHTML = `<div class="ch-no">${esc(b.name)} · 共 ${total} 章</div><h2>${esc(title)}</h2>` +
+      sec.innerHTML = `<div class="ch-no">${esc(b.name)} · 共 ${bodyChapterCount(b) || total} 章</div><h2>${esc(title)}</h2>` +
         `<div class="body">${parasMap(paras, imgMaxH())}</div>` + (last ? pageTailHtml() : '');
       page.appendChild(sec);
       R.buf.push(idx);
@@ -3363,6 +4312,9 @@
     const stage = $('#r-stage'), page = $('#r-page');
     const s = S.state.settings;
     if (!stage || !page) return;
+    /* debug 打点：分页是翻章最重的一段同步工作，超阈值打日志。
+       安卓端在 logcat 按 JS/W 过滤即可看到，验证优化效果不用猜。 */
+    const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
     /* 先确保 mode-paged 已生效，否则量到的是滚动模式的宽度 */
     $('#reader').classList.toggle('mode-paged', true);
 
@@ -3506,7 +4458,11 @@
      * 的探针真实排版每一页，超出就把末尾段落挪到下一页。
      *
      * 两道保险，缺一不可（踩过：没有上限时页面只有一段却永远装不下，会不停新建空白页，
-     * 直接把 WebView 卡死）：单页只剩一段就认输；总移动次数给个预算。 */
+     * 直接把 WebView 卡死）：单页只剩一段就认输；总移动次数给个预算。
+     *
+     * 性能：旧实现每挪一段就把整页 innerHTML 重建一次并读 scrollHeight（强制回流），
+     * 一章几十页、每页数次挪动就是上百次整页重建，是翻章卡顿的主因。现在按平均段高
+     * 一次估算要挪几段，每页最多实测几次，DOM 重建次数降一个数量级。 */
     if (pages.length) {
       const probe = mk('');
       try {
@@ -3518,17 +4474,23 @@
           b.innerHTML = parasMap(arr, imgMaxH());
           return probe.scrollHeight - probe.clientHeight;
         };
-        let budget = Math.max(30, pages.length * 6);
+        const avgH = Math.max(24,
+          heights.reduce((a, b) => a + b, 0) / Math.max(1, heights.length) + MB);
+        let budget = Math.max(12, pages.length * 5);
         const maxPages = pages.length * 2 + 3;
         for (let i = 0; i < pages.length && budget > 0; i++) {
-          while (budget-- > 0) {
+          let guard = 0;
+          while (budget-- > 0 && guard++ < 4) {
             const isLast = i === pages.length - 1;
-            if (overOf(pages[i], i === 0, isLast) <= 0) break;
-            if (pages[i].length <= 1) break;      // 只剩一段还装不下：宁可它满页，也不再推
-            if (pages.length >= maxPages) break;
-            const t = pages[i].pop();
-            if (!pages[i + 1]) pages.push([]);
-            pages[i + 1].unshift(t);
+            const over = overOf(pages[i], i === 0, isLast);
+            if (over <= 0 || pages[i].length <= 1 || pages.length >= maxPages) break;
+            /* 按溢出高度一次挪走足够多的段，而不是「挪一段 → 整页重建实测一次」 */
+            const need = Math.max(1, Math.min(pages[i].length - 1, Math.ceil(over / avgH)));
+            for (let k = 0; k < need; k++) {
+              const t = pages[i].pop();
+              if (!pages[i + 1]) pages.push([]);
+              pages[i + 1].unshift(t);
+            }
           }
         }
       } catch (e) {
@@ -3543,6 +4505,13 @@
     pagedKey = key;
     R.pages = pagedPages;
     R.page = clamp(R.page, 0, R.pages.length - 1);
+    if (t0) {
+      const ms = performance.now() - t0;
+      if (ms > 120) {
+        console.warn('[moread] 分页耗时 ' + ms.toFixed(0) + 'ms / ' +
+          R.paras.length + ' 段 / ' + pages.length + ' 页');
+      }
+    }
   }
 
   function updateProgress(reset) {
@@ -3561,21 +4530,41 @@
          章节段里」更新当前章。offscreen 段落有 content-visibility 会让 offsetTop
          略有浮动，但各段先后顺序不变，判定不受影响。 */
       if (R.buf && R.buf.length > 1) {
+        /* 章节段位置缓存：旧实现每帧遍历所有段读 offsetTop，缓冲段数随连续阅读
+           线性增长，越读越卡。段只会往后追加，已存在段的 top 不变 —— 缓存到
+           DOM 引用 + 容器宽度，只在段集合变化或转屏时重算，滚动帧只读 scrollTop。 */
         const secs = $$('#r-page .ch-sec');
-        const line = stage.scrollTop + stage.clientHeight * 0.4;
-        let cur = +secs[0].dataset.ci, curEl = secs[0];
-        for (const sec of secs) {
-          if (sec.offsetTop <= line) { cur = +sec.dataset.ci; curEl = sec; } else break;
+        if (!R._secPos || R._secPos.w !== stage.clientWidth ||
+            R._secPos.secs.length !== secs.length ||
+            R._secPos.secs.some((el, i) => el !== secs[i])) {
+          R._secPos = {
+            w: stage.clientWidth,
+            secs: Array.from(secs),
+            items: secs.map(sec => ({
+              ci: +sec.dataset.ci,
+              title: sec.dataset.title || '',
+              chars: +sec.dataset.chars || 0,
+              top: sec.offsetTop,
+              height: sec.offsetHeight
+            }))
+          };
         }
-        if (cur !== R.ci) {
-          R.ci = cur;
-          R.title = curEl.dataset.title || R.title;
-          R.chars = +curEl.dataset.chars || R.chars;
+        const items = R._secPos.items;
+        const line = stage.scrollTop + stage.clientHeight * 0.4;
+        let idx = 0;
+        for (let i = 0; i < items.length; i++) {
+          if (items[i].top <= line) idx = i; else break;
+        }
+        const curEl = items[idx];
+        if (curEl.ci !== R.ci) {
+          R.ci = curEl.ci;
+          R.title = curEl.title || R.title;
+          R.chars = curEl.chars || R.chars;
           $('#r-title').innerHTML = `${esc(b.name)}<em>${esc(R.title)}</em>`;
           $('#r-info').textContent = `本章 ${R.chars.toLocaleString()} 字`;
           updateTocActive();
         }
-        within = clamp((line - curEl.offsetTop) / Math.max(1, curEl.offsetHeight), 0, 1);
+        within = clamp((line - curEl.top) / Math.max(1, curEl.height), 0, 1);
       }
       overall = ((R.ci + within) / Math.max(1, b.total)) * 100;
     }
@@ -3600,11 +4589,14 @@
     R.noAnim = true;                     // 重排不是翻页，别连播两次翻页动画
     try {
       pagedKey = '';                     // 强制按新尺寸重排
-      renderChapter(0);
+      /* 原实现为了先拿到新页数再定位，renderChapter(0) 连调两次 —— 手机点屏
+         唤出/收起工具栏是高频率操作，每次都把整页 DOM 重建 + 动画做两遍。
+         layoutPages() 只算分页不碰正文 DOM，定位后渲染一次即可。 */
+      layoutPages();
       if (before > 1 && R.pages.length > 1) {
         R.page = clamp(Math.round(ratio * (R.pages.length - 1)), 0, R.pages.length - 1);
-        renderChapter(0);
       }
+      renderChapter(0);   // 入参是翻页方向（0=淡入），页码已写进 R.page
     } finally { R.noAnim = false; }
     updateProgress(true);
   }
@@ -3658,20 +4650,135 @@
     }
   }
 
+  /* ---------------- 目录 / 书签面板 ----------------
+   * 书签原来占一个侧栏入口，翻到别的书也能看到一堆混在一起的书签。
+   * 现在它跟目录共用这个面板、按书归档：在书里点「书签」页签看的就是这本的。 */
+  function closeTocPanel() {
+    const p = $('#r-toc-panel');
+    if (p) p.classList.remove('open');
+    const m = $('#toc-mask');
+    if (m) m.classList.remove('on');
+  }
+
+  function setTocTab(tab) {
+    R.tocTab = tab === 'bm' ? 'bm' : 'toc';
+    const isBm = R.tocTab === 'bm';
+    $$('#toc-tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === R.tocTab));
+    const tl = $('#toc-list'), bl = $('#bm-list');
+    if (tl) tl.hidden = isBm;
+    if (bl) bl.hidden = !isBm;
+    if (isBm) buildBookmarks(); else buildToc();
+  }
+
+  function bookmarksOfBook() {
+    const b = R.book;
+    if (!b) return [];
+    return S.state.bookmarks
+      .filter(x => x.bookId === b.id)
+      .sort((a, c) => (a.ci - c.ci) || (a.at - c.at));
+  }
+
+  function buildBookmarks() {
+    const box = $('#bm-list');
+    if (!box) return;
+    const bms = bookmarksOfBook();
+    const tabN = $('#bm-tab-n');
+    if (tabN) tabN.textContent = bms.length ? ` ${bms.length}` : '';
+    const cnt = $('#toc-count');
+    if (cnt) cnt.textContent = bms.length ? `${bms.length} 个` : '';
+    if (!bms.length) {
+      box.innerHTML = `<div class="bm-empty">这本书还没有书签。<br>
+        读到想记住的地方，点顶栏的<b>书签</b>图标（快捷键 B）。<br>
+        书签会记下章节和当时的位置，只属于这本书。</div>`;
+      return;
+    }
+    box.innerHTML = bms.map(x => `<div class="bm-item" data-bm="${x.id}">
+        <div class="bm-t">${esc(x.title || '第 ' + (x.ci + 1) + ' 章')}</div>
+        <div class="bm-s">${esc(x.text || '（这一页没有摘到文字）')}</div>
+        <div class="bm-m"><span>${fmtWhen(x.at)}${x.pct ? ` · 全章 ${Math.round(x.pct * 100)}%` : ''}</span>
+          <button class="bm-del" data-bmdel="${x.id}">删除</button></div>
+      </div>`).join('');
+    $$('#bm-list [data-bm]').forEach(el => el.onclick = e => {
+      if (e.target.closest('[data-bmdel]')) return;
+      const bm = S.state.bookmarks.find(y => y.id === el.dataset.bm);
+      if (!bm) return;
+      R.page = 0;
+      loadChapter(bm.ci, bm.pct);
+      closeTocPanel();
+    });
+    $$('#bm-list [data-bmdel]').forEach(b => b.onclick = e => {
+      e.stopPropagation();
+      S.state.bookmarks = S.state.bookmarks.filter(y => y.id !== b.dataset.bmdel);
+      save(true);
+      buildBookmarks();
+      toast('已删除书签');
+    });
+  }
+
+  /* ---------------- 目录：哪些算「章」，哪些不算 ----------------
+     出版社做的 epub 里，卷首的封面 / 版权页 / 目录页，以及前言、序、附录、后记、致谢
+     在 spine 里和正文章节长得一模一样。以前它们全被算进「共 N 章」，一本书 40 章能
+     显示成 47 章，目录里的序号也跟着错位（看着是第 3 章，点进去是版权页后面那章）。
+     现在分三类：
+       · 封面 / 版权页 / 目录页 —— 目录里直接不列（没人要读它们）
+       · 前言 / 序 / 附录 / 后记 / 致谢 —— 归到「卷首 · 附录」一组，不计入章节数
+       · 其余 —— 正文章节，按 1..N 连续编号
+     判定只看标题（不碰正文索引），所以 data-ci 仍是原始下标，点击、进度、书签都对得上。 */
+  const TOC_JUNK_RE = /^(?:封面|封底|护封|书脊|书名页|扉页|版权页?|版权信息|版权声明|目录|目\s*录|contents|table of contents|cover|front cover|back cover|title\s*page|copyright|colophon)$/i;
+  const TOC_EXTRA_RE = /^(?:前言|序言|序|自序|代序|总序|推荐序|译者序|编者序|引言|引子|导言|导论|作者的话|作者引言|作者序|编者的话|译者的话|内容简介|内容提要|本书简介|作者简介|关于作者|后记|编后记|译后记|跋|附录.*|致谢|参考文献|参考书目|注释|注释表|插图|插图目录|名人推荐|媒体推荐|完本感言|完结感言|上架感言|作者感言|写在前面|写在最后|感言|foreword|preface|introduction|afterword|appendix\w*|acknowledg\w*|bibliography|notes|about the author|praise)$/i;
+
+  const tocTitleOf = c => (typeof c === 'string' ? c : (c && c.title) || '');
+  /** 去掉「第 3 章」「3.」「（一）」这类前缀，只留称呼本身再比对 */
+  function tocKey(title) {
+    return String(title || '')
+      .replace(/^[\s　]+|[\s　]+$/g, '')
+      .replace(/^第[零一二三四五六七八九十百千两0-9]{1,9}[章节回卷篇集][\s:：.、·-]*/i, '')
+      .replace(/^[(（\[【]?\d{1,4}[)）\]】.、:：\s]+/, '')
+      .replace(/[\s:：.、·-]+$/, '');
+  }
+  const isJunkTitle = t => TOC_JUNK_RE.test(tocKey(t));
+  const isExtraTitle = t => !isJunkTitle(t) && TOC_EXTRA_RE.test(tocKey(t));
+  /** 书架/详情页显示「共 N 章」时用这个：不含前言附录，也不含封面版权页 */
+  function bodyChapterCount(b) {
+    const list = (b && b.chapters) || [];
+    if (!list.length) return (b && b.total) || 0;
+    let n = 0;
+    for (let i = 0; i < list.length; i++) if (!isJunkTitle(tocTitleOf(list[i])) && !isExtraTitle(tocTitleOf(list[i]))) n++;
+    return n || (b && b.total) || 0;
+  }
+
   function buildToc() {
     const b = R.book;
     const list = b.chapters || [];
-    $('#toc-count').textContent = `共 ${list.length} 章`;
-    $('#toc-list').innerHTML = list.map((c, i) => {
-      const title = typeof c === 'string' ? c : c.title;
-      return `<div class="toc-item ${i === R.ci ? 'on' : ''}" data-ci="${i}"><span>${i + 1}</span>${esc(title)}</div>`;
-    }).join('');
+    const extra = [], body = [];
+    list.forEach((c, i) => {
+      const t = tocTitleOf(c);
+      if (isJunkTitle(t)) return;                       // 封面 / 版权 / 目录页：不列
+      (isExtraTitle(t) ? extra : body).push({ i, t });
+    });
+    /* 整本都是前言附录的（散文集、只抓了一篇的书）就别分组了，否则正文组是空的 */
+    const split = extra.length > 0 && body.length > 0;
+    const row = (it, n) => `<div class="toc-item ${it.i === R.ci ? 'on' : ''}" data-ci="${it.i}">`
+      + `<span class="${n ? '' : 'dot'}">${n || '·'}</span>${esc(it.t)}</div>`;
+
+    let html = '';
+    if (split) {
+      html += `<div class="toc-group">卷首 · 附录<em>${extra.length} 篇</em></div>`;
+      html += extra.map(it => row(it, 0)).join('');
+      html += `<div class="toc-group">正文<em>${body.length} 章</em></div>`;
+      html += body.map((it, k) => row(it, k + 1)).join('');
+      $('#toc-count').textContent = `共 ${body.length} 章 · 另有卷首附录 ${extra.length} 篇`;
+    } else {
+      const all = body.concat(extra).sort((a, c) => a.i - c.i);
+      html = all.map((it, k) => row(it, k + 1)).join('');
+      $('#toc-count').textContent = `共 ${all.length} 章`;
+    }
+    $('#toc-list').innerHTML = html;
     R.tocOn = null;                       // 列表重建了，旧的「当前项」引用作废
     $$('#toc-list .toc-item').forEach(el => el.onclick = () => {
       R.page = 0;
       loadChapter(+el.dataset.ci, 0);
-      $('#r-toc-panel').classList.remove('open');
-      $('#toc-mask').classList.remove('on');
+      closeTocPanel();
     });
     updateTocActive();
   }
@@ -3680,6 +4787,7 @@
        （老实现还会对当前项 scrollIntoView，等于每翻一页逼一次排版），
        目录打开时 buildToc 会重新标一次，所以这里直接返回。 */
     if (!$('#r-toc-panel').classList.contains('open')) return;
+    if (R.tocTab === 'bm') return;        // 书签页签下没有「当前章高亮」这回事
     if (R.tocOn && R.tocOn.isConnected) R.tocOn.classList.remove('on');
     const on = document.querySelector(`#toc-list .toc-item[data-ci="${R.ci}"]`);
     if (!on) { R.tocOn = null; return; }
@@ -3710,13 +4818,21 @@
       pct = max > 10 ? stage.scrollTop / max : 0;
       text = (R.paras.find(p => !isImgPara(p)) || '').slice(0, 60);
     }
-    const exist = S.state.bookmarks.find(x => x.bookId === b.id && x.ci === R.ci);
-    if (exist) { toast('这一章已经加过书签了'); return; }
+    /* 同一章可以加多个书签（长章节里两处都想记），只挡「几乎同一个位置」
+       的重复点击，避免手抖连按出好几条一模一样的 */
+    const exist = S.state.bookmarks.find(x => x.bookId === b.id && x.ci === R.ci && Math.abs((x.pct || 0) - pct) < 0.015);
+    if (exist) { toast('这个位置已经有书签了'); return; }
     S.state.bookmarks.unshift({
       id: uid('B'), bookId: b.id, name: b.name, ci: R.ci, title: R.title, pct, text, at: Date.now()
     });
     save(true);
-    toast('已添加书签');
+    toast('已添加书签 · 在目录面板的「书签」里看');
+    if (R.tocTab === 'bm' && $('#r-toc-panel').classList.contains('open')) buildBookmarks();
+    else {
+      const n = bookmarksOfBook().length;
+      const tabN = $('#bm-tab-n');
+      if (tabN) tabN.textContent = n ? ` ${n}` : '';
+    }
     $('#r-bookmark').classList.add('on');
     setTimeout(() => $('#r-bookmark').classList.remove('on'), 800);
   }
@@ -3837,15 +4953,131 @@
     setTimeout(speakNext, 60);
   }
 
-  /* 关于我们：版本、开源地址、公众号二维码。
+  /* ---------------- 检查更新 ----------------
+     Gitee 主源（国内直连稳），GitHub 兜底；两边都读 releases/latest，取版本高的。
+     网页版默认不主动发网络请求，所以只在用户点「检查」时才请求，结果缓存 30 分钟。 */
+  const GITEE_REPO = 'daily-miku/moread';
+  const GH_REPO = 'RoutineMiku/MoRead-Windows';
+  const GITEE_HOME = 'https://gitee.com/' + GITEE_REPO;
+  const GH_HOME = 'https://github.com/' + GH_REPO;
+  const DOWNLOAD_URL = 'https://routinemiku.github.io/MoRead-Windows/download.html';
+  const UPDATE_KEY = 'moread.update';
+
+  function openExternal(url) {
+    try {
+      if (mo.openExternal) return mo.openExternal(url);
+      window.open(url, '_blank', 'noopener');
+    } catch (e) {
+      try { window.open(url, '_blank', 'noopener'); } catch (_) { toast('打不开这个地址'); }
+    }
+  }
+
+  const verParts = v => String(v || '').replace(/^v/i, '').split(/[.\-+]/).slice(0, 3).map(n => parseInt(n, 10) || 0);
+  function cmpVer(a, b) {
+    const x = verParts(a), y = verParts(b);
+    for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i];
+    return 0;
+  }
+
+  async function fetchJSON(url, ms) {
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = setTimeout(() => { if (ctl) ctl.abort(); }, ms || 6000);
+    try {
+      const r = await fetch(url, {
+        cache: 'no-store',
+        headers: { Accept: 'application/json' },
+        signal: ctl ? ctl.signal : undefined
+      });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return await r.json();
+    } finally { clearTimeout(timer); }
+  }
+
+  function pickRelease(j, source) {
+    if (!j || !j.tag_name) return null;
+    return {
+      source,
+      version: String(j.tag_name).replace(/^v/i, ''),
+      tag: String(j.tag_name),
+      url: j.html_url || (source === 'Gitee' ? GITEE_HOME + '/releases' : GH_HOME + '/releases'),
+      notes: String(j.body || '').slice(0, 400),
+      at: j.published_at || j.created_at || ''
+    };
+  }
+
+  async function checkUpdate(force) {
+    if (!force) {
+      try {
+        const c = JSON.parse(localStorage.getItem(UPDATE_KEY) || 'null');
+        if (c && c.at && Date.now() - c.at < 30 * 60 * 1000) return c.result;
+      } catch (e) { }
+    }
+    const all = (await Promise.all([
+      fetchJSON(`https://gitee.com/api/v5/repos/${GITEE_REPO}/releases/latest`)
+        .then(j => pickRelease(j, 'Gitee')).catch(() => null),
+      fetchJSON(`https://api.github.com/repos/${GH_REPO}/releases/latest`)
+        .then(j => pickRelease(j, 'GitHub')).catch(() => null)
+    ])).filter(Boolean);
+    if (!all.length) throw new Error('Gitee 和 GitHub 都没连上');
+    all.sort((a, b) => cmpVer(b.version, a.version));
+    const best = all[0];
+    const result = {
+      current: S.info.version,
+      latest: best.version,
+      source: best.source,
+      sourceUrl: best.url,
+      hasNew: cmpVer(best.version, S.info.version) > 0,
+      at: Date.now()
+    };
+    try { localStorage.setItem(UPDATE_KEY, JSON.stringify({ at: result.at, result })); } catch (e) { }
+    return result;
+  }
+
+  /* 一个按钮两种状态：平时是「检查」，发现新版变「去下载」 */
+  async function runUpdateUI(btn, note) {
+    if (!btn) return;
+    btn.disabled = true;
+    btn.textContent = '检查中…';
+    btn.onclick = null;
+    if (note) { note.className = ''; note.textContent = '正在读取 Gitee / GitHub …'; }
+    try {
+      const r = await checkUpdate(true);
+      btn.disabled = false;
+      if (r.hasNew) {
+        if (note) {
+          note.className = 'upd-new';
+          note.innerHTML = `发现新版本 <b>v${esc(r.latest)}</b> · 来自 ${esc(r.source)}`;
+        }
+        btn.textContent = '去下载';
+        btn.onclick = () => openExternal(DOWNLOAD_URL);
+      } else {
+        if (note) {
+          note.className = 'upd-ok';
+          note.textContent = `已是最新 v${r.current} · ${r.source} 检查于 ${new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`;
+        }
+        btn.textContent = '再检查';
+        btn.onclick = () => runUpdateUI(btn, note);
+      }
+    } catch (e) {
+      btn.disabled = false;
+      btn.textContent = '重试';
+      if (note) { note.className = 'upd-err'; note.textContent = '检查失败：' + (e.message || '网络不通'); }
+      btn.onclick = () => runUpdateUI(btn, note);
+    }
+  }
+
+  /* 关于我们：版本、开源地址、公众号二维码、作者抖音。
      三端共用这一个弹窗，图片走相对路径（ui/ 与 dist-web 里各放一份）。 */
   const GITHUB_URL = 'https://github.com/RoutineMiku/MoRead-Windows';
+  const DOUYIN_URL = 'https://v.douyin.com/9TIIxVCANig/';
+  const DOUYIN_ID = 'RoutineMiku';
   function aboutPanel() {
     const plat = OS_NAME();
     openModal(`<div class="about">
       <img class="about-logo" src="logo.png" alt="墨读" />
       <div class="about-name">墨读</div>
       <div class="about-ver">v${esc(S.info.version)} · ${plat}</div>
+      <div class="about-upd"><button class="btn sm" id="ab-upd">检查更新</button><span id="ab-upd-note"></span></div>
       <p class="about-desc">本地优先的阅读器。书架、书源、进度、备份都在你自己手里，不上传、不追踪，换设备用备份文件搬走。</p>
       <a class="about-link" href="${GITHUB_URL}" target="_blank" rel="noreferrer noopener">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.4 7.4 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
@@ -3855,10 +5087,25 @@
         <img src="gzh-qr.jpg" alt="公众号二维码" />
         <span>微信扫码关注公众号<br /><small>版本更新与书源分享都在这里</small></span>
       </div>
+      <div class="about-qr dy" id="ab-dy" role="button" tabindex="0" title="点一下复制抖音主页链接">
+        <img src="douyin-qr.png" alt="抖音码" />
+        <span>抖音扫码找我 · 联系作者<br /><small>抖音号 ${DOUYIN_ID} · 点这里复制主页链接<br />日常 MIKU，更新和使用问题都能直接说</small></span>
+      </div>
       <div class="about-by">powered by <b>routinemiku</b></div>
     </div>
     <div class="modal-actions"><button class="btn primary" id="ab-ok">知道了</button></div>`);
     $('#ab-ok').onclick = closeModal;
+    const ub = $('#ab-upd');
+    if (ub) ub.onclick = () => runUpdateUI(ub, $('#ab-upd-note'));
+    const dy = $('#ab-dy');
+    const copy = async () => {
+      const ok = await copyText(DOUYIN_URL);
+      toast(ok ? '抖音链接已复制，粘到抖音里就能打开' : '复制没成功，抖音号是 ' + DOUYIN_ID, 3000);
+    };
+    if (dy) {
+      dy.onclick = copy;
+      dy.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); copy(); } };
+    }
   }
 
   /* 阅读器里的「Aa」排版面板：字号 / 行距 / 段距 / 字体 / 翻页方式 / 主题。
@@ -3889,6 +5136,10 @@
           <span class="ts-v"></span></div>
         <div class="ts-row"><span class="ts-k">翻页</span>
           <div class="seg" id="ts-mode"><button data-v="scroll" class="${s.pageMode === 'scroll' ? 'on' : ''}">滚动</button><button data-v="paged" class="${s.pageMode === 'paged' ? 'on' : ''}">翻页</button></div>
+          <span class="ts-v"></span></div>
+        <div class="ts-row"><span class="ts-k">宽度</span>
+          <div class="seg" id="ts-width">${WIDTH_MODES.map(k =>
+            `<button data-v="${k}" class="${widthMode(s) === k ? 'on' : ''}">${WIDTH_LABELS[k]}</button>`).join('')}</div>
           <span class="ts-v"></span></div>
         <div class="ts-row"><span class="ts-k">主题</span>
           <div class="swatches" id="ts-theme">
@@ -3934,13 +5185,17 @@
       $$('#ts-mode button').forEach(x => x.classList.remove('on'));
       b.classList.add('on'); s.pageMode = b.dataset.v; R.page = 0; relayout(); save();
     });
+    $$('#ts-width button').forEach(b => b.onclick = () => {
+      $$('#ts-width button').forEach(x => x.classList.remove('on'));
+      b.classList.add('on'); s.widthMode = b.dataset.v; relayout(); save();
+    });
     $$('#ts-theme .sw').forEach(el => el.onclick = () => {
       $$('#ts-theme .sw').forEach(x => x.classList.remove('on'));
       el.classList.add('on'); setTheme(el.dataset.t); save();
     });
     $('#ts-reset').onclick = () => {
       s.fontSize = 19; s.lineHeight = 1.7; s.paraGapEm = 0.5; s.paraGap = true;
-      s.fontFamily = 'serif'; s.typoV = 1;
+      s.fontFamily = 'serif'; s.widthMode = 'comfort'; s.typoV = 1;
       applyReaderStyle(); if (R.book && R.paras.length) renderChapter(); save();
       closeModal(); toast('已恢复推荐排版');
     };
@@ -4009,21 +5264,78 @@
       .replace(/[\s·、,，.。:：\-—_()（）\[\]【】]/g, '').toLowerCase();
   }
 
+  /**
+   * 在（可能已经变了的）目录里按标题找回「上次读的那一章」。
+   * 章节索引只在同一份目录里才有意义：备份记的是原书源目录的索引，
+   * 站点补全目录、换源、或者目录从「最新章节 12 条」变成 716 章之后，
+   * 同一个 ci 指向的就是完全不同的章（显示第59章、点进去第660章）。
+   */
+  function matchChapterIndex(chapters, want, hint, oldTotal) {
+    if (!chapters || !chapters.length) return -1;
+    if (!String(want || '').trim()) return -1;
+    const nw = normChapTitle(want);
+    const hits = [];
+    chapters.forEach((c, i) => {
+      if (nw && normChapTitle(c.title) === nw) hits.push(i);
+    });
+    if (!hits.length && nw) {
+      /* 站点在标题里加了前后缀（「第59章 xxx（1/2）」）：退一步用包含关系 */
+      chapters.forEach((c, i) => {
+        const t2 = normChapTitle(c.title);
+        if (!t2 || hits.indexOf(i) >= 0) return;
+        if (t2.indexOf(nw) === 0 || nw.indexOf(t2) === 0) hits.push(i);
+      });
+    }
+    if (!hits.length) {
+      /* 标题被彻底改过：用章节号兜底（第59章 ↔ 第059章） */
+      const no = Engine.chapNo(want);
+      if (isFinite(no)) chapters.forEach((c, i) => { if (Engine.chapNo(c.title) === no) hits.push(i); });
+    }
+    if (!hits.length) return -1;
+    if (hits.length === 1) return hits[0];
+    /* 同名章节（「第1章」在好几个卷里都出现）：挑离原位置最近的那个 */
+    const guess = oldTotal && oldTotal !== chapters.length ? (hint || 0) * (chapters.length / oldTotal) : (hint || 0);
+    return hits.reduce((best, i) => (Math.abs(i - guess) < Math.abs(best - guess) ? i : best), hits[0]);
+  }
+
   /* 换源时同一个关键词会在多个源上反复搜：10 分钟内直接复用结果，
      第二次打开换源基本是立刻出列表，不用再等一轮网络。 */
   const SEARCH_MEMO = new Map();
   const MEMO_TTL = 10 * 60e3;
+  /* 目录也缓存：换回上次用过的源时不用再抓一遍（588 章那本书一次要 700ms+） */
+  const TOC_MEMO = new Map();
+  function memoTocGet(src, bookUrl) {
+    const m = TOC_MEMO.get(src.id + '|' + bookUrl);
+    return m && Date.now() - m.at < MEMO_TTL ? m.toc : null;
+  }
+  function memoTocPut(src, bookUrl, toc) {
+    if (TOC_MEMO.size > 60) TOC_MEMO.clear();
+    TOC_MEMO.set(src.id + '|' + bookUrl, { at: Date.now(), toc });
+  }
+  async function fetchToc(src, bookUrl) {
+    const hit = memoTocGet(src, bookUrl);
+    if (hit) return hit;
+    const toc = await withTimeout(Engine.getToc(netGet, src, bookUrl), 30000);
+    if (toc && toc.chapters && toc.chapters.length) memoTocPut(src, bookUrl, toc);
+    return toc;
+  }
   function memoSearch(src, kw) {
     const k = src.id + '|' + kw;
     const m = SEARCH_MEMO.get(k);
     if (m && Date.now() - m.at < MEMO_TTL) return Promise.resolve(m.hits);
     /* 请求本身也要带超时：JS 这边 7 秒就放弃等它了，但底层连接不会跟着取消，
        安卓上会一直占着桥线程到默认的 18 秒 —— 并发一高就全在排队。 */
-    const net = u => mo.net(Object.assign({ timeout: 8000 }, u));
+    const net = u => netGet(Object.assign({ timeout: 8000 }, u));
     const p = Engine.search(net, src, kw).then(hits => {
       if (SEARCH_MEMO.size > 400) SEARCH_MEMO.clear();
       SEARCH_MEMO.set(k, { at: Date.now(), hits });
       return hits;
+    }, err => {
+      /* 失败也记一笔：两千多个源里死源占大多数，不缓存的话每次打开换源面板
+         都要陪它们把超时再等一遍 */
+      if (SEARCH_MEMO.size > 400) SEARCH_MEMO.clear();
+      SEARCH_MEMO.set(k, { at: Date.now(), hits: [], dead: true });
+      throw err;
     });
     /* withTimeout 会先放手，底层请求失败时别冒成未处理的 rejection */
     p.catch(() => {});
@@ -4034,7 +5346,7 @@
     const b = R.book || (S.state.books.find(x => x.id === S.switchBookId));
     if (!b) return;
     const enabled = S.state.sources.filter(s => s.enabled && s.searchUrl);
-    if (!enabled.length) { toast('没有启用的网络书源，先去「书源」里启用'); return; }
+    if (!enabled.length) { toast('没有启用的网络书源，先去「扩展 → 书源」里启用'); return; }
     /* 从原版备份恢复后动辄两千多个源，只搜 24 个等于把备份里排在后面的源全丢掉，
        「以前能看的那个源」往往就找不到。书源多时自动把上限提上来。 */
     let cap = clamp(S.state.settings.switchLimit || 24, 4, 120);
@@ -4057,7 +5369,7 @@
     const srcs = pool.slice().sort(cmp).slice(0, cap);
     const srcRank = new Map(srcs.map((s, i) => [s.id, i]));
     const skipped = enabled.length - srcs.length;
-    const conc = isAndroidApp() ? 5 : 8;
+    const conc = isAndroidApp() ? 6 : 10;
     const kw = (typeof kwOverride === 'string' && kwOverride.trim())
       ? kwOverride.trim() : cleanSearchKw(b.name);
 
@@ -4076,12 +5388,12 @@
     const swWeb = $('#sw-web');
     if (swWeb) swWeb.onclick = () => {
       closeModal();
-      setView('web');
+      setSearchMode('web');
+      setView('search');
       setTimeout(() => {
-        const i = $('#wa-input');
-        if (i) { i.value = kw; }
-        const j = $('#w-url');
-        if (j) { j.value = kw; j.focus(); }
+        const i = $('#search-input');
+        if (i) i.value = kw;
+        runSearch(kw);
       }, 60);
     };
 
@@ -4154,35 +5466,65 @@
       if (r) applySwitch(r, btn);
     });
 
-    const worker = async () => {
+    /* 高级源（带 jsLib 的书源）执行规则时走同步请求，一发起就把主线程钉住几百毫秒到 1.5 秒。
+       以前它们和普通源一起被 8 个并发拉着跑，换源面板就一直在卡。
+       现在拆成两条队列：普通源照旧并发，高级源一次只跑一个，跑前先把控制权还给界面。 */
+    const isAdv = s => !!s.jsLib;
+    const plainSrcs = srcs.filter(s => !isAdv(s));
+    const advSrcs = srcs.filter(isAdv);
+    const stillOpen = () => !stopped && document.body.contains(box) && $('#modal').classList.contains('open');
+    const tryOne = async s => {
+      try {
+        const r = await withTimeout(memoSearch(s, kw), isAdv(s) ? 6000 : 4500);
+        const fresh = [];
+        for (const x of r) {
+          /* 整页兜底解析出来的「结果」多数不是书，换源列表里只会添乱 */
+          if (x.loose) continue;
+          const a = normChapTitle(x.name), t = normChapTitle(kw);
+          if (!(a === t || a.includes(t) || t.includes(a))) continue;
+          const key = x.sourceId + '|' + x.bookUrl;
+          if (keys.has(key)) continue;
+          keys.add(key);
+          hits.push(x);
+          fresh.push(x);
+        }
+        if (fresh.length) appendHits(fresh);
+      } catch (e) { /* 单个源失败不影响其他 */ }
+      done++;
+      progress();
+    };
+    const plainWorker = async () => {
       while (true) {
-        if (stopped || hits.length >= 20) return;
-        /* 弹窗关掉（或已经切到别的源）就别再搜了：安卓上继续跑只会拖慢后面的章节加载 */
-        if (!document.body.contains(box) || !$('#modal').classList.contains('open')) return;
+        if (stopped || hits.length >= 12) return;
+        if (!stillOpen()) return;
         const i = cursor++;
-        if (i >= srcs.length) return;
-        const s = srcs[i];
-        try {
-          const r = await withTimeout(memoSearch(s, kw), 7000);
-          const fresh = [];
-          for (const x of r) {
-            /* 整页兜底解析出来的「结果」多数不是书，换源列表里只会添乱 */
-            if (x.loose) continue;
-            const a = normChapTitle(x.name), t = normChapTitle(kw);
-            if (!(a === t || a.includes(t) || t.includes(a))) continue;
-            const key = x.sourceId + '|' + x.bookUrl;
-            if (keys.has(key)) continue;
-            keys.add(key);
-            hits.push(x);
-            fresh.push(x);
-          }
-          if (fresh.length) appendHits(fresh);
-        } catch (e) { /* 单个源失败不影响其他 */ }
-        done++;
-        progress();
+        if (i >= plainSrcs.length) return;
+        await new Promise(r => setTimeout(r, 0));      // 让界面先画一帧
+        await tryOne(plainSrcs[i]);
       }
     };
-    await Promise.all(Array.from({ length: Math.min(conc, srcs.length) }, worker));
+    /* 高级源默认不搜：它们跑一次要把界面钉住 0.5~1.6 秒，
+       换源面板的主要体验应该是「立刻有列表」。想试的用户点一下就跑。 */
+    let advRunning = false;
+    const runAdv = async () => {
+      if (advRunning) return;
+      advRunning = true;
+      for (const s of advSrcs) {
+        if (stopped) return;
+        if (!stillOpen()) return;
+        const el = $('#sw-prog-t');
+        if (el) el.textContent = `正在试高级源 ${advSrcs.indexOf(s) + 1}/${advSrcs.length}：${s.name}（脚本源，界面会卡一下）`;
+        await new Promise(r => setTimeout(r, 30));
+        const before = hits.length;
+        await tryOne(s);
+        if (hits.length > before) {
+          box.classList.remove('searching');
+          box.insertAdjacentHTML('beforeend', hits.slice(before).map(rowHtml).join(''));
+          box.scrollTop = box.scrollHeight;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(conc, plainSrcs.length)) }, plainWorker));
     finished = true;
     sortHits();
     if (document.body.contains(box)) {
@@ -4193,7 +5535,27 @@
       const st = $('#sw-stop');
       if (st) st.remove();
       progress();
+      if (advSrcs.length) {
+        const bar = document.createElement('div');
+        bar.className = 'sw-adv';
+        bar.innerHTML = `<span>还有 ${advSrcs.length} 个「脚本书源」没试（规则是 JS，跑起来会卡一下界面）</span>
+          <button class="btn sm" id="sw-adv">试一下</button>`;
+        box.parentNode.insertBefore(bar, box.nextSibling);
+        const b2 = bar.querySelector('#sw-adv');
+        if (b2) b2.onclick = () => { b2.disabled = true; b2.textContent = '试运行中…'; runAdv(); };
+      }
     }
+  }
+
+  /* 阅读器顶部那行小字：换源/更新目录这种「要等一会儿」的动作拿它当进度条，
+     比弹窗好——不挡正文，也不会有第二个窗口跳出来打断阅读。 */
+  function showReaderBusy(msg) {
+    const el = $('#r-loading');
+    if (el) el.textContent = msg || '加载中…';
+  }
+  function hideReaderBusy() {
+    const el = $('#r-loading');
+    if (el) el.textContent = '';
   }
 
   async function applySwitch(r, btn) {
@@ -4206,20 +5568,27 @@
     const label = btn ? btn.textContent : '';
     const busy = on => { if (!btn) return; btn.disabled = on; btn.textContent = on ? '切换中…' : label; };
     busy(true);
-    toast('正在获取新源目录…');
+    /* 先把面板收掉：目录要抓 0.7~2 秒，让用户盯着一个不动的弹窗就是「卡」
+       （目录有缓存时下面几乎是瞬间完成的） */
+    const cached = memoTocGet(src, r.bookUrl);
+    closeModal();
+    showReaderBusy(`正在切到「${src.name}」…`);
     let toc;
     try {
-      toc = await withTimeout(Engine.getToc(mo.net, src, r.bookUrl), 30000);
+      toc = await fetchToc(src, r.bookUrl);
     } catch (e) {
       busy(false);
+      hideReaderBusy();
       return toast('换源失败：' + (e.message || e));
     }
-    if (!toc.chapters.length) { busy(false); return toast('这个源没有目录，换一个试试'); }
+    if (!toc.chapters.length) { busy(false); hideReaderBusy(); return toast('这个源没有目录，换一个试试'); }
+    if (cached) hideReaderBusy();
 
     const curTitle = R.title || '';
     const curNorm = normChapTitle(curTitle);
-    let idx = toc.chapters.findIndex(c => normChapTitle(c.title) === curNorm);
-    if (idx < 0) idx = toc.chapters.findIndex(c => normChapTitle(c.title).includes(curNorm) && curNorm.length > 1);
+    /* 换源后目录顺序/章数都可能变，索引不可信，一律按标题找回当前章 */
+    let idx = matchChapterIndex(toc.chapters, curTitle, R.ci, b.chapters ? b.chapters.length : 0);
+    if (idx < 0 && curNorm) idx = toc.chapters.findIndex(c => normChapTitle(c.title).includes(curNorm) && curNorm.length > 1);
     if (idx < 0) idx = clamp(R.ci, 0, toc.chapters.length - 1);
 
     /* 标记为用户手工选的源：以后再导入备份时不要把他选的覆盖回备份里的旧源 */
@@ -4237,23 +5606,29 @@
     if (toc.info.intro && !b.intro) b.intro = toc.info.intro;
     await mo.cache.clear(b.id);
     save(true);
-    closeModal();
     renderShelf();          // 书架卡片上的来源名 / 进度跟着换，不然回到书架像没换成
     R.chapters = b.chapters;
     R.ci = idx;
     buildToc();
     if (R.book) await loadChapter(idx, 0);
+    hideReaderBusy();
     toast(`已换到「${src.name}」，定位到 ${toc.chapters[idx].title.slice(0, 20)}`);
   }
 
 
   /* ---------------- 绑定阅读器 ---------------- */
   /* ---------------- 全屏 ---------------- */
+  /* 真实全屏态的本地镜像。mo.win.isFull 在三端都是函数（Electron 还是异步 IPC），
+     以前 closeReader 里写成 `if (mo.win.isFull)`——函数的布尔值恒为 true，
+     于是每次关书都会 toggle 一次全屏：普通窗口被缩放后关书突然铺满整屏。
+     这里只认 onState / isFull() 回报的真实状态，退出时才有必要 toggle。 */
+  let fullscreenState = false;
   async function toggleFullscreen() {
     const on = await mo.win.fullscreen();
     syncFullscreen(!!on);
   }
   function syncFullscreen(on) {
+    fullscreenState = !!on;
     document.body.classList.toggle('is-full', !!on);
     const btn = $('#r-full');
     if (btn) {
@@ -4267,6 +5642,16 @@
     $('#r-back').onclick = closeReader;
     $('#r-close').onclick = closeReader;
     $('#r-full').onclick = toggleFullscreen;
+    /* 顶栏一键轮换展示宽度：舒适 → 宽幅 → 铺满，设置页/排版面板是同一份状态 */
+    if ($('#r-width')) $('#r-width').onclick = () => {
+      const s = S.state.settings;
+      const next = WIDTH_MODES[(WIDTH_MODES.indexOf(widthMode(s)) + 1) % WIDTH_MODES.length];
+      s.widthMode = next;
+      applyReaderStyle();
+      if (R.book && R.paras.length) renderChapter();
+      save();
+      toast('展示宽度：' + WIDTH_LABELS[next]);
+    };
     if (mo.win.onState) mo.win.onState(s => { if (s && typeof s.fullscreen === 'boolean') syncFullscreen(s.fullscreen); });
     // 包一层 Promise.resolve：就算哪天 isFull 返回的不是 Promise，也只丢一个全屏状态，
     // 不会在模块顶层抛异常把后面所有绑定（含 bindAndroid / boot）全部带走
@@ -4286,12 +5671,10 @@
     $('#r-toc').onclick = () => {
       const open = $('#r-toc-panel').classList.toggle('open');
       $('#toc-mask').classList.toggle('on', open);
-      if (open) buildToc();
+      if (open) setTocTab(R.tocTab || 'toc');
     };
-    $('#toc-mask').onclick = () => {
-      $('#r-toc-panel').classList.remove('open');
-      $('#toc-mask').classList.remove('on');
-    };
+    $$('#toc-tabs button').forEach(b => b.onclick = () => setTocTab(b.dataset.tab));
+    $('#toc-mask').onclick = closeTocPanel;
     $$('#r-swatches .sw').forEach(el => el.onclick = () => setTheme(el.dataset.t));
     $('#r-bookmark').onclick = addBookmark;
     $('#r-tts').onclick = () => { if (R.tts) stopTTS(); else startTTS(0); };
@@ -4473,14 +5856,14 @@
         closeReader();
         return true;
       }
-      if (S.view === 'web' && isAndroidApp()) {
-        /* 有浏览历史就退一步，没有历史但在看某个页面就先回到搜书首页 */
-        if (WA.stack.length || WA.lastUrl) {
-          const wb = $('#wa-back');
-          if (wb) { wb.click(); return true; }
-        }
-        setView('shelf');
-        return true;
+      /* 扩展里的子页（书源 / 历史 / 统计）先退回扩展菜单，再退到书架 */
+      if (S.view === 'ext' && S.ext) { S.ext = null; renderExt(); const t = $('#tb-title'); if (t) t.textContent = '扩展'; return true; }
+      /* 设置里的模块页（阅读 / 朗读 / 备份…）先退回设置菜单 */
+      if (S.view === 'settings' && S.set) { S.set = null; renderSettings(); const t = $('#tb-title'); if (t) t.textContent = '设置'; return true; }
+      /* 网页搜书里点进某个站之后，返回应当退回搜索结果那一页 */
+      if (S.view === 'search' && S.searchMode === 'web' && WA.stack.length) {
+        const wb = $('#wa-back');
+        if (wb && !wb.disabled) { wb.click(); return true; }
       }
       if (S.view !== 'shelf') { setView('shelf'); return true; }
       return false;
@@ -4500,6 +5883,8 @@
         if (/\.zip$/i.test(p.name || '')) {
           const r = await mo.testImportZip(p.path);
           if (!r.ok) return toast(r.error || '无法识别这个备份');
+          /* 直接落到「数据与备份」那一页，别让用户在设置菜单里再找一遍 */
+          S.set = 'data';
           setView('settings');
           showRestoreConfirm(r);
         } else if (/\.json$/i.test(p.name || '')) {
@@ -4529,6 +5914,9 @@
       get reader() { return R; },
       openReader, loadChapter, runSearch, ttsVoices, ttsOrderedVoices, pickSearchSources,
       previewOnlineBook, readPreview, resolveImgs, paintOnline,   // 预览 / 漫画取图：自动化验证用
+      previewWebBook, waFetch, upgradeWa,                          // 网页书预览 / 抓取：自动化验证用
+      renderWaResult,                                              // 网页搜书结果渲染：自动化验证用
+      showSourcePicker, groupResults,   // 搜索结果合并 / 换源面板：自动化验证用
       doImport   // 自动化导入用：绕过 pickBooks（contextBridge 对象不可改写）
     };
   }

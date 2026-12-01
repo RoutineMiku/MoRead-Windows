@@ -169,7 +169,9 @@ Description: ${APP_NAME_EN} - local-first ebook reader
   ]);
   const outPath = path.join(DIST, debName);
   fs.writeFileSync(outPath, deb);
-  fs.rmSync(stage, { recursive: true, force: true });
+  /* 清理失败不能影响产物：批量删除在沙箱里可能被安全钩子拦下（>50 个文件），
+     deb 已经写好了，留着临时目录下次再清即可 */
+  try { fs.rmSync(stage, { recursive: true, force: true }); } catch (e) { console.warn('[清理跳过] ' + e.message.split('\n')[0]); }
   console.log(`[${archName}] 完成：${debName}（${(deb.length / 1048576).toFixed(1)} MB）`);
   return outPath;
 }
