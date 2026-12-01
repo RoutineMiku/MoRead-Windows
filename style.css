@@ -1411,3 +1411,32 @@ html[data-layout="portrait"] .set-wrap.one{padding:2px 14px 24px;}
 html[data-layout="portrait"] .set-menu .ext-stat{font-size:10.5px;padding:2px 7px;}
 html[data-layout="portrait"] .set-menu .ext-ico{width:36px;height:36px;flex:0 0 36px;border-radius:10px;}
 html[data-layout="portrait"] .searchbox .smode{height:26px;font-size:12px;}
+
+/* ==================================================================
+ * 阅读展示宽度：舒适（默认居中窄栏）/ 宽幅 / 铺满
+ * 放在文件末尾：移动端 html[data-layout] 对 .page 有同优先级规则，
+ * 这里的选择器必须写在后面（展开态还带 data-sw，故再加一条高优先级）。
+ * JS 分页器读的是 computed padding，改边距后翻页会自动按新宽度重排。
+ * ================================================================== */
+/* 宽幅：仍居中，但一行上限放宽到约 1180px；翻页模式本来就铺满，只放宽行宽 */
+.reader:not(.mode-paged)[data-width="wide"] .page{max-width:min(1180px, 100%);margin-left:auto;margin-right:auto;}
+html[data-layout][data-sw] .reader:not(.mode-paged)[data-width="wide"] .page{max-width:min(1180px, 100%);}
+.reader.mode-paged[data-width="wide"] .page{
+  padding-inline:max(26px, calc((100% - var(--page-max, 1444px)) / 2));
+}
+/* 铺满：正文占满阅读区，只留最小安全边距（折叠屏圆角/手势区仍让开） */
+.reader[data-width="fill"] .page{
+  max-width:none;width:100%;margin-left:0;margin-right:0;
+  padding-left:max(24px, var(--sa-left, 0px), calc(var(--corner-bl, 0px) * .5));
+  padding-right:max(24px, var(--sa-right, 0px), calc(var(--corner-br, 0px) * .5));
+}
+html[data-layout][data-sw] .reader[data-width="fill"] .page,
+html[data-layout][data-orientation] .reader[data-width="fill"] .page{
+  max-width:none;width:100%;
+  padding-left:max(24px, var(--sa-left, 0px), calc(var(--corner-bl, 0px) * .5));
+  padding-right:max(24px, var(--sa-right, 0px), calc(var(--corner-br, 0px) * .5));
+}
+/* 底栏跟着正文走：铺满时不再收在 940px 里 */
+.reader[data-width="fill"] .rb-row{max-width:none;}
+/* 手机上顶栏按钮本来就挤，宽度入口放进「Aa 排版」面板，不占顶栏 */
+html[data-layout="portrait"] #r-width{display:none;}
