@@ -1439,4 +1439,45 @@ html[data-layout][data-orientation] .reader[data-width="fill"] .page{
 /* 底栏跟着正文走：铺满时不再收在 940px 里 */
 .reader[data-width="fill"] .rb-row{max-width:none;}
 /* 手机上顶栏按钮本来就挤，宽度入口放进「Aa 排版」面板，不占顶栏 */
-html[data-layout="portrait"] #r-width{display:none;}
+html[data-layout="portrait"] #r-width,
+html[data-layout="portrait"] #r-book{display:none;}
+
+/* ==================================================================
+ * 书本模式（横屏双页）：#r-page 变左右等宽两叶，铺满整个阅读区。
+ * 测量盒在 layoutPages 里用同一套 .page > .leaf 结构，JS 与 CSS 口径一致。
+ * ================================================================== */
+.reader.mode-book .page,
+html[data-layout] .reader.mode-book .page,
+html[data-layout][data-sw] .reader.mode-book .page,
+html[data-layout][data-orientation] .reader.mode-book .page{
+  max-width:none;width:100%;height:100%;margin:0;padding:0;overflow:hidden;
+  display:grid;grid-template-columns:1fr 1fr;position:relative;
+}
+/* 中缝书脊：一道细影把左右两页分开，不占宽度，不挡点击 */
+.reader.mode-book .page::after{
+  content:"";position:absolute;top:0;bottom:0;left:50%;width:14px;transform:translateX(-50%);
+  background:linear-gradient(90deg,transparent,rgba(0,0,0,.07) 46%,rgba(0,0,0,.11) 50%,rgba(0,0,0,.07) 54%,transparent);
+  pointer-events:none;z-index:1;
+}
+.reader[data-theme="night"].mode-book .page::after{
+  background:linear-gradient(90deg,transparent,rgba(0,0,0,.35) 46%,rgba(0,0,0,.45) 50%,rgba(0,0,0,.35) 54%,transparent);
+}
+.reader.mode-book .leaf{
+  min-width:0;height:100%;overflow:hidden;display:flex;flex-direction:column;
+  padding-block:20px 26px;
+  padding-left:max(32px, var(--sa-left, 0px), calc(var(--corner-bl, 0px) * .5));
+  padding-right:32px;
+}
+.reader.mode-book .leaf:last-child{
+  padding-left:32px;
+  padding-right:max(32px, var(--sa-right, 0px), calc(var(--corner-br, 0px) * .5));
+}
+.reader.mode-book .leaf .body{flex:1;display:flex;flex-direction:column;justify-content:space-between;}
+.reader.mode-book .leaf h2{font-size:24px;margin:8px 0 22px;}
+.reader.mode-book .leaf .end{margin-top:22px;}
+.reader.mode-book .leaf.blank .ch-no{opacity:.35;}
+.reader.mode-book .rb-row{max-width:none;}
+@media (max-height:520px){
+  .reader.mode-book .leaf{padding-block:12px 14px;}
+  .reader.mode-book .leaf h2{font-size:20px;margin:4px 0 12px;}
+}

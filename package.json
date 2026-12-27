@@ -1,7 +1,7 @@
 {
   "name": "moread",
   "productName": "墨读",
-  "version": "0.6.16",
+  "version": "0.6.17",
   "description": "墨读 · 本地优先的阅读器（Windows / Linux / macOS / Android / 网页 / 鸿蒙 / iOS）",
   "main": "src/main.js",
   "author": "routinemiku",
@@ -25,6 +25,7 @@
     "android:release": "node build/android-build.js --release",
     "android:bundle": "node build/android-build.js --release --bundle",
     "deb": "node build/deb.js",
+    "msix": "node build/msix.js",
     "copyright": "node build/soft-copyright.js",
     "release:publish": "node build/release-upload.js",
     "push": "node build/push-repos.js",

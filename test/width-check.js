@@ -95,9 +95,10 @@ await wait(900);
 const fullExit = !!(await mo.win.isFull());
 ok('全屏关书：退出全屏并复原尺寸', !fullExit && fs() === beforeClose, `isFull=${fullExit} ${beforeClose} → ${fs()}`);
 
-/* ---------- 7. 翻页模式下的三档 ---------- */
+/* ---------- 7. 翻页模式下的三档（先关书本双页，专测单页边距） ---------- */
 await t.openReader('L1', 1);
 await wait(600);
+for (let i = 0; i < 3 && S.settings.spreadMode !== 'off'; i++) { $('#r-book').click(); await wait(250); }
 $('#r-type').click();
 await wait(300);
 const pagedBtn = document.querySelector('#ts-mode button[data-v="paged"]');

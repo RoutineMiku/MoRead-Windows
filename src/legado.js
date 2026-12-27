@@ -47,7 +47,8 @@ function toLegadoSources(sources) {
     },
     ruleContent: {
       content: s.ruleContent?.content || '',
-      nextContentUrl: s.ruleContent?.nextContentUrl || ''
+      nextContentUrl: s.ruleContent?.nextContentUrl || '',
+      replace: Array.isArray(s.ruleContent?.replace) ? s.ruleContent.replace : []
     }
   }));
 }

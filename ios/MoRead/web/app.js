@@ -3130,6 +3130,9 @@ addEventListener('message', e => {
           <div class="row"><div class="rl">展示宽度<small>舒适居中 / 宽幅 / 左右铺满，滚动与翻页都生效</small></div>
             <div class="seg" id="s-width">${WIDTH_MODES.map(k =>
               `<button data-v="${k}" class="${wm === k ? 'on' : ''}">${WIDTH_LABELS[k]}</button>`).join('')}</div></div>
+          <div class="row"><div class="rl">书本模式<small>横屏双页铺满、左右翻页（需先用「翻页」方式）</small></div>
+            <div class="seg" id="s-spread">${SPREAD_MODES.map(k =>
+              `<button data-v="${k}" class="${spreadMode(s) === k ? 'on' : ''}">${SPREAD_LABELS[k]}</button>`).join('')}</div></div>
           <div class="row"><div class="rl">阅读时自动预取下一章<small>翻到章尾直接接上，弱网时少等一会儿</small></div>
             <div class="switch ${s.autoCacheNext ? 'on' : ''}" data-set="autoCacheNext"><i></i></div></div>
         </div>
@@ -3319,6 +3322,11 @@ addEventListener('message', e => {
       b.classList.add('on'); s.widthMode = b.dataset.v;
       applyReaderStyle(); save();
       if (R.book) renderChapter();
+    });
+    $$('#s-spread button').forEach(b => b.onclick = () => {
+      $$('#s-spread button').forEach(x => x.classList.remove('on'));
+      b.classList.add('on'); s.spreadMode = b.dataset.v; save();
+      if (R.book) relayoutPagedKeepPage(); else applyReaderStyle();
     });
     $$('#s-conc button').forEach(b => b.onclick = () => {
       $$('#s-conc button').forEach(x => x.classList.remove('on'));
@@ -3791,6 +3799,28 @@ addEventListener('message', e => {
     return WIDTH_MODES.indexOf(s && s.widthMode) >= 0 ? s.widthMode : 'comfort';
   }
 
+  /* 书本模式：横屏（PC / 平板 / 折叠屏展开横握）下左右两页铺满阅读区，左右翻页。
+     auto 只在横屏且宽度够两栏时开启；on 强制双页（窄手机会自动退化，不挤成两条缝） */
+  const SPREAD_MODES = ['auto', 'on', 'off'];
+  const SPREAD_LABELS = { auto: '自动(横屏)', on: '双页', off: '关闭' };
+  function spreadMode(s) {
+    return SPREAD_MODES.indexOf(s && s.spreadMode) >= 0 ? s.spreadMode : 'auto';
+  }
+  function isLandscapeView() {
+    const o = (document.documentElement && document.documentElement.dataset.orientation) || '';
+    if (o === 'landscape') return true;
+    if (o === 'portrait') return false;
+    return innerWidth > innerHeight * 1.1;
+  }
+  function isBookMode() {
+    const s = S.state.settings;
+    if (!s || s.pageMode !== 'paged') return false;
+    const m = spreadMode(s);
+    if (m === 'off') return false;
+    const wideEnough = Math.max(document.documentElement.clientWidth || 0, innerWidth) >= 860;
+    return m === 'on' ? wideEnough : (isLandscapeView() && wideEnough);
+  }
+
   function applySettings() {
     const s = S.state.settings;
     $('#reader').dataset.theme = s.theme;
@@ -3818,23 +3848,35 @@ addEventListener('message', e => {
     page.style.setProperty('--r-lh', s.lineHeight);
     page.style.setProperty('--para-gap', paraGapEm(s) + 'em');
     /* 分页模式一行字数跟着展示宽度走：舒适 58 字（原样）、宽幅 76 字；
-       「铺满」由 CSS 直接取消上限，不靠这里的大数值兜着。 */
-    page.style.setProperty('--page-max', Math.round(s.fontSize * (wm === 'wide' ? 76 : 58)) + 'px');
+       「铺满」由 CSS 直接取消上限，不靠这里的大数值兜着；书本双页每叶约 34 字。 */
     page.classList.toggle('nofamily', s.fontFamily !== 'serif');
-    $('#reader').classList.toggle('mode-paged', s.pageMode === 'paged');
-    $('#reader').dataset.width = wm;
+    const paged = s.pageMode === 'paged';
+    const book = isBookMode();
+    const reader = $('#reader');
+    reader.classList.toggle('mode-paged', paged);
+    reader.classList.toggle('mode-book', book);
+    reader.dataset.width = wm;
+    reader.dataset.spread = book ? 'on' : 'off';
+    /* 书本双页下每叶只占一半宽，行宽上限按整屏算会失效，改用半屏 34 字左右 */
+    const lineLimit = book ? 34 : (wm === 'wide' ? 76 : 58);
+    page.style.setProperty('--page-max', Math.round(s.fontSize * lineLimit) + 'px');
     const wb = $('#r-width');
     if (wb) {
       wb.classList.toggle('on', wm !== 'comfort');
       wb.title = `展示宽度：${WIDTH_LABELS[wm]}（点击切换）`;
     }
+    const bb = $('#r-book');
+    if (bb) {
+      bb.classList.toggle('on', spreadMode(s) !== 'off');
+      bb.title = `书本模式：${SPREAD_LABELS[spreadMode(s)]}（点击切换，横屏双页左右翻）`;
+    }
     $('#r-fs-num').textContent = s.fontSize;
     /* 分页时底栏翻的是页，不是章 —— 文案跟着模式走，免得以为一下跳一章 */
     const prev = $('#r-prev'), next = $('#r-next');
-    if (prev) prev.textContent = s.pageMode === 'paged' ? '上一页' : '上一章';
-    if (next) next.textContent = s.pageMode === 'paged' ? '下一页' : '下一章';
-    if (prev) prev.title = s.pageMode === 'paged' ? '上一页（← / PageUp）' : '上一章';
-    if (next) next.title = s.pageMode === 'paged' ? '下一页（→ / PageDown / 空格）' : '下一章';
+    if (prev) prev.textContent = !paged ? '上一章' : (book ? '上一跨页' : '上一页');
+    if (next) next.textContent = !paged ? '下一章' : (book ? '下一跨页' : '下一页');
+    if (prev) prev.title = !paged ? '上一章' : (book ? '上一跨页（← / PageUp）' : '上一页（← / PageUp）');
+    if (next) next.title = !paged ? '下一章' : (book ? '下一跨页（→ / PageDown / 空格）' : '下一页（→ / PageDown / 空格）');
   }
 
   /* 换书 / 退出阅读器时彻底复位。
@@ -4054,7 +4096,9 @@ addEventListener('message', e => {
         if (!ch) throw new Error('章节不存在');
         title = ch.title;
         const cached = await mo.cache.get(b.id, R.ci);
-        if (cached && cached.text && cached.text.length) {
+        /* partial=上次只抓到一部分（后续页失败）的残缺缓存，不能当完整正文一直用：
+           重新联网抓一次，抓全了再覆盖缓存 */
+        if (cached && cached.text && cached.text.length && !cached.partial) {
           paras = cached.text;
         } else {
           loading.textContent = '加载正文…';
@@ -4072,7 +4116,8 @@ addEventListener('message', e => {
             if (!paras.length) throw new Error('这一章的图片都下载失败了，可能是站点防盗链');
           }
           /* 缓存写入不必挡着渲染：IndexedDB 快但也是异步的，先出字再落盘 */
-          Promise.resolve(mo.cache.set(b.id, R.ci, { title, text: paras })).catch(() => { });
+          Promise.resolve(mo.cache.set(b.id, R.ci, { title, text: paras, partial: !!r.partial })).catch(() => { });
+          if (r.partial) toast('本章后续页没抓全，可点右上角「换源」换一个源重试', 6000);
         }
         if (S.state.settings.autoCacheNext) {
           /* 预取接下来两章：翻页时直接命中缓存，体感快一截 */
@@ -4138,11 +4183,11 @@ addEventListener('message', e => {
   async function prefetch(b, src, idx) {
     try {
       const hit = await mo.cache.get(b.id, idx);
-      if (hit) return;
+      if (hit && !hit.partial) return;
       const ch = b.chapters[idx];
       if (!ch) return;
       const r = await Engine.getContent(netGet, src, ch.url);
-      if (r.paras.length) await mo.cache.set(b.id, idx, { title: ch.title, text: r.paras });
+      if (r.paras.length) await mo.cache.set(b.id, idx, { title: ch.title, text: r.paras, partial: !!r.partial });
     } catch (e) { /* 预取失败无所谓 */ }
   }
 
@@ -4158,14 +4203,14 @@ addEventListener('message', e => {
     const ch = b.chapters && b.chapters[idx];
     if (!ch) throw new Error('章节不存在');
     const cached = await mo.cache.get(b.id, idx);
-    if (cached && cached.text && cached.text.length) return { title: ch.title, paras: cached.text };
+    if (cached && cached.text && cached.text.length && !cached.partial) return { title: ch.title, paras: cached.text };
     const src = srcForBook(b);
     if (!src) throw new Error('书源已被删除，无法继续加载');
     const r = await withTimeout(Engine.getContent(netGet, src, ch.url), 30000);
     if (!r.paras.length) throw new Error('正文为空，检查正文规则');
     const paras = r.paras.some(isRemoteImg) ? await resolveImgs(r.paras, src) : r.paras;
     if (!paras.length) throw new Error('这一章的图片都下载失败了');
-    await mo.cache.set(b.id, idx, { title: ch.title, text: paras });
+    await mo.cache.set(b.id, idx, { title: ch.title, text: paras, partial: !!r.partial });
     if (S.state.settings.autoCacheNext && idx + 1 < (b.chapters || []).length) prefetch(b, src, idx + 1);
     return { title: ch.title, paras };
   }
@@ -4251,30 +4296,55 @@ addEventListener('message', e => {
     } catch (e) { el.style.willChange = ''; /* 老 WebView 不支持就算了 */ }
   }
 
+  /** 单叶（单页或书本模式的一页）的内部 HTML；尾页带「本章完」，
+   *  放不下时由调用方省掉，避免把正文挤出可视区 */
+  function leafInner(ps, first, tail) {
+    /* 首页显示书名 + 章节名，之后的书页只留一行轻页眉 —— 与 layoutPages 里的
+       测量模板保持一致，否则每页可用高度算多了，正文会溢出到页外 */
+    return pageHeadHtml(first) + `<div class="body">${parasMap(ps, imgMaxH())}</div>` +
+      (tail ? pageTailHtml() : '');
+  }
+  function dropTailIfOverflow(leafEl) {
+    const bEl = leafEl.querySelector('.body');
+    if (bEl && bEl.scrollHeight > bEl.clientHeight + 1 && leafEl.lastElementChild) {
+      leafEl.removeChild(leafEl.lastElementChild);
+    }
+  }
+
   function renderChapter(dir) {
     const b = R.book;
     const s = S.state.settings;
     const page = $('#r-page');
+    applyReaderStyle();
 
     if (s.pageMode === 'paged') {
       layoutPages();
-      const ps = R.pages[R.page] || [];
-      /* 首页显示书名 + 章节名，之后的书页只留一行轻页眉 —— 与 layoutPages 里的
-         测量模板保持一致，否则每页可用高度算多了，正文会溢出到页外 */
-      page.innerHTML = pageHeadHtml(R.page === 0) +
-        `<div class="body">${parasMap(ps, imgMaxH())}</div>`;
-      if (R.page === R.pages.length - 1) {
-        page.insertAdjacentHTML('beforeend', pageTailHtml());
-        /* 「本章完」是装饰，放不下就省掉：正文区被内容占满时它会被挤出页面。
-           page 高度已锁死 100%，看正文区是否溢出来判断。 */
-        const bEl = page.querySelector('.body');
-        if (bEl && bEl.scrollHeight > bEl.clientHeight + 1 && page.lastElementChild) {
-          page.removeChild(page.lastElementChild);
-        }
+      const total = R.pages.length;
+      if (isBookMode()) {
+        /* 书本模式：R.pages 仍按「单叶」存，R.page 落在偶数叶（跨页起点） */
+        const start = R.page - (R.page % 2);
+        R.page = start;
+        const l = R.pages[start] || [], r = R.pages[start + 1] || [];
+        const hasR = r.length > 0;
+        page.innerHTML = '<div class="leaf"></div><div class="leaf"></div>';
+        const leaves = page.querySelectorAll('.leaf');
+        leaves[0].innerHTML = leafInner(l, start === 0, !hasR && start === total - 1);
+        leaves[1].innerHTML = leafInner(r, false, hasR && start + 1 === total - 1);
+        leaves[0].classList.toggle('blank', !l.length);
+        leaves[1].classList.toggle('blank', !r.length);
+        if (!hasR) dropTailIfOverflow(leaves[0]);
+        else dropTailIfOverflow(leaves[1]);
+        pageAnim(page, dir);
+        $('#r-stage').scrollTop = 0;
+        $('#r-pagenum').textContent = `${start + 1}-${Math.min(start + 2, total)}/${total} 页`;
+      } else {
+        const ps = R.pages[R.page] || [];
+        page.innerHTML = leafInner(ps, R.page === 0, R.page === total - 1);
+        if (R.page === total - 1) dropTailIfOverflow(page);
+        pageAnim(page, dir);
+        $('#r-stage').scrollTop = 0;
+        $('#r-pagenum').textContent = `${R.page + 1}/${total} 页`;
       }
-      pageAnim(page, dir);
-      $('#r-stage').scrollTop = 0;
-      $('#r-pagenum').textContent = `${R.page + 1}/${R.pages.length} 页`;
     } else {
       /* 连续滚动：本章是缓冲区第一段，滚近底部时 maybeContinueScroll 会把下一章接在
          后面（见 prefetch 之后）。缓冲区结构：#r-page > section.ch-sec[data-ci] */
@@ -4315,29 +4385,60 @@ addEventListener('message', e => {
     /* debug 打点：分页是翻章最重的一段同步工作，超阈值打日志。
        安卓端在 logcat 按 JS/W 过滤即可看到，验证优化效果不用猜。 */
     const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
-    /* 先确保 mode-paged 已生效，否则量到的是滚动模式的宽度 */
-    $('#reader').classList.toggle('mode-paged', true);
+    /* 先确保 mode-paged / mode-book 已生效，否则量到的是滚动模式的宽度 */
+    const reader = $('#reader');
+    const book = isBookMode();
+    reader.classList.toggle('mode-paged', true);
+    reader.classList.toggle('mode-book', book);
 
-    const cs = getComputedStyle(page);
-    const padTop = parseFloat(cs.paddingTop) || 0;
-    const padBottom = parseFloat(cs.paddingBottom) || 0;
-    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
-    const availW = Math.max(240, Math.round((page.clientWidth || stage.clientWidth) - padX));
+    /* 测量盒必须挂在 #reader 里：页眉 h2 / ch-no 的样式带 .reader.mode-paged 前缀，
+       挂在 body 下量出来的头部高度和真实渲染不一样，availH 会差出一截 */
+    const host = reader || document.body;
+    const de = document.documentElement;
+    const hidden = !stage.clientHeight || !(page.clientWidth || stage.clientWidth);
+    const stageW = stage.clientWidth || host.clientWidth || 1200;
+    const stageH = stage.clientHeight || host.clientHeight || 800;
+    /* 书本模式一叶只占阅读区一半宽，边距按 .leaf 的 computed padding 取，
+       和真实渲染完全同源；普通模式仍读 .page 的 computed padding。 */
+    let padTop = 0, padBottom = 0, padLeft = 0, padRight = 0, pageW;
+    if (book) {
+      pageW = Math.floor(stageW / 2);
+      const pm = document.createElement('div');
+      pm.className = 'page';
+      pm.style.cssText = `position:absolute;left:-9999px;top:0;visibility:hidden;pointer-events:none;width:${pageW}px;height:auto;display:block;padding:0;`;
+      pm.innerHTML = '<div class="leaf"><div class="body"></div></div>';
+      host.appendChild(pm);
+      const lcs = getComputedStyle(pm.querySelector('.leaf'));
+      padTop = parseFloat(lcs.paddingTop) || 0;
+      padBottom = parseFloat(lcs.paddingBottom) || 0;
+      padLeft = parseFloat(lcs.paddingLeft) || 0;
+      padRight = parseFloat(lcs.paddingRight) || 0;
+      host.removeChild(pm);
+    } else {
+      const cs = getComputedStyle(page);
+      padTop = parseFloat(cs.paddingTop) || 0;
+      padBottom = parseFloat(cs.paddingBottom) || 0;
+      padLeft = parseFloat(cs.paddingLeft) || 0;
+      padRight = parseFloat(cs.paddingRight) || 0;
+      pageW = page.clientWidth || stageW;
+    }
+    const padX = padLeft + padRight;
+    const availW = Math.max(200, Math.round(pageW - padX));
 
     const boxStyle = `position:absolute;left:-9999px;top:0;visibility:hidden;pointer-events:none;` +
       `height:auto;display:block;` +   // 覆盖 .mode-paged .page 的 height:100% / flex，否则量出整屏高
-      `width:${availW + padX}px;padding:${padTop}px ${parseFloat(cs.paddingRight) || 0}px ${padBottom}px ${parseFloat(cs.paddingLeft) || 0}px;` +
+      (book
+        ? `width:${pageW}px;padding:0;`
+        : `width:${availW + padX}px;padding:${padTop}px ${padRight}px ${padBottom}px ${padLeft}px;`) +
       `max-width:none;margin:0;`;
-    /* 测量盒必须挂在 #reader 里：页眉 h2 / ch-no 的样式带 .reader.mode-paged 前缀，
-       挂在 body 下量出来的头部高度和真实渲染不一样，availH 会差出一截 */
-    const host = $('#reader') || document.body;
     const mk = inner => {
       const d = document.createElement('div');
       d.className = 'page' + (s.fontFamily !== 'serif' ? ' nofamily' : '');
       d.style.cssText = boxStyle;
       d.style.setProperty('--r-fs', s.fontSize + 'px');
       d.style.setProperty('--r-lh', s.lineHeight);
-      d.style.setProperty('--para-gap', measPadV(s));      d.innerHTML = inner;
+      d.style.setProperty('--para-gap', measPadV(s));
+      d.innerHTML = book ? `<div class="leaf">${inner}</div>` : inner;
       /* 正文区在真实页里是 flex 容器（竖向摊开），测量盒要还原成块级流，
          否则段落高度相加的口径和渲染时不一致 */
       d.querySelectorAll('.body').forEach(b => { b.style.display = 'block'; b.style.flex = 'none'; });
@@ -4361,10 +4462,14 @@ addEventListener('message', e => {
     const baseNext = baseOf(false);
     const baseFirst = baseOf(true);
 
-    const availH = Math.max(80, Math.round(stage.clientHeight - baseNext));
+    const availH = Math.max(80, Math.round(stageH - baseNext));
     /* 首页要多扣「书名 + 章节标题」比一行页眉多出来的高度 */
     const firstPenalty = Math.max(0, Math.round(baseFirst - baseNext));
-    const key = [availW, availH, firstPenalty, s.fontSize, s.lineHeight, s.fontFamily, paraGapEm(s),
+    /* 缓存键必须覆盖一切影响分页的因子：缺了 stage 宽高 / 方向 / 宽度档 / 书本模式，
+       转屏或切换宽度后会直接复用旧切页，导致后续页溢出被裁掉、看起来「只有一页」 */
+    const key = [availW, availH, firstPenalty, stageW, stageH, book,
+      de.dataset.orientation || '', de.dataset.layout || '', reader.dataset.width || '',
+      s.fontSize, s.lineHeight, s.fontFamily, paraGapEm(s),
       R.paras.length, R.ci, (R.book || {}).id, R.title].join('|');
     if (!force && key === pagedKey && pagedPages) {
       R.pages = pagedPages;
@@ -4410,6 +4515,10 @@ addEventListener('message', e => {
     };
 
     const pages = [[]];
+    const totalChars = R.paras.reduce((n, p) => n + (isImgPara(p) ? 0 : p.length), 0);
+    /* 单段超长（有的书源整章不分段，就是一大坨文本）时按字数放宽循环上限，
+       原来写死 400 次会把长章节后半截直接丢掉 */
+    const maxGuard = Math.max(400, Math.ceil(totalChars / 8));
     /* 首页先扣掉标题占的高度，后续页从 0 开始 */
     let cur = 0, used = firstPenalty;
     let sp = null;                       // 行中截断的测量元素（复用同一个，避免反复插拔）
@@ -4431,7 +4540,7 @@ addEventListener('message', e => {
       /* 空页也放不下：按剩余高度从行中间截断 */
       if (!sp) { sp = document.createElement('p'); bEl.appendChild(sp); }
       let rest = R.paras[i], guard = 0;
-      while (rest && guard++ < 400) {
+      while (rest && guard++ < maxGuard) {
         /* 图片没有「行」的概念，截断逻辑不适用：整张塞进当前空页（限高已保证
            空页放得下），走下一轮。正常流程到不了这里，纯防御。 */
         if (isImgPara(rest)) { pages[cur].push(rest); used = Math.min(whole, availH); break; }
@@ -4439,7 +4548,8 @@ addEventListener('message', e => {
         const full = sp.offsetHeight + MB;
         if (full <= availH + 0.5) { pages[cur].push(rest); used = full; rest = ''; break; }
         const node = sp.firstChild;
-        let off = node ? fitOffset(node, availH, rest.length) : 0;
+        /* maxH 要扣掉段距 MB：否则最后一行加上段距就顶出页外 */
+        let off = node ? fitOffset(node, Math.max(12, availH - MB), rest.length) : 0;
         if (off <= 0) { pages[cur].push(rest); used = availH; break; }  // 高度不足一行，硬放避免死循环
         /* 落点在标点上时顺延一个字，免得下一页首行以标点开头 */
         if (off < rest.length && /[，。！？；：、）】》」』…—]/.test(rest[off])) off += 1;
@@ -4466,7 +4576,7 @@ addEventListener('message', e => {
     if (pages.length) {
       const probe = mk('');
       try {
-        probe.style.height = stage.clientHeight + 'px';
+        probe.style.height = stageH + 'px';
         probe.style.overflow = 'hidden';
         const overOf = (arr, first, last) => {
           probe.innerHTML = pageHeadHtml(first) + '<div class="body"></div>' + (last ? pageTailHtml() : '');
@@ -4502,9 +4612,12 @@ addEventListener('message', e => {
     }
 
     pagedPages = pages.length ? pages : [[]];
-    pagedKey = key;
+    pagedKey = hidden ? '' : key;         // 隐藏态量的尺寸不可信，别写进缓存
     R.pages = pagedPages;
     R.page = clamp(R.page, 0, R.pages.length - 1);
+    if (hidden) requestAnimationFrame(() => {
+      if (R.book && S.state.settings.pageMode === 'paged' && $('#r-stage').clientHeight) relayoutPagedKeepPage();
+    });
     if (t0) {
       const ms = performance.now() - t0;
       if (ms > 120) {
@@ -4520,7 +4633,9 @@ addEventListener('message', e => {
     const s = S.state.settings;
     let within, overall;
     if (s.pageMode === 'paged') {
-      within = R.pages.length > 1 ? R.page / (R.pages.length - 1) : 1;
+      /* 书本模式一跨页占两叶，进度按右叶算，翻到最后一跨页才是 100% */
+      const pos = R.page + (isBookMode() ? 1 : 0);
+      within = R.pages.length > 1 ? Math.min(1, pos / (R.pages.length - 1)) : 1;
       overall = ((R.ci + within) / Math.max(1, b.total)) * 100;
     } else {
       const stage = $('#r-stage');
@@ -4584,8 +4699,14 @@ addEventListener('message', e => {
   /** 阅读区高度变了（顶/底栏滑入滑出、转屏）后，按原比例落回对应页重新排版 */
   function relayoutPagedKeepPage() {
     if (!R.book || S.state.settings.pageMode !== 'paged') return;
+    applyReaderStyle();                  // 方向/窗口变了要先重算是否书本模式
+    const book = isBookMode();
     const before = R.pages.length;
-    const ratio = before > 1 ? R.page / (before - 1) : 0;
+    const pos = R.page + (book ? 1 : 0);
+    /* 只有一页/一跨页时就是开头，不能把 pos/(before-1)=1/1 当成「已在末尾」，
+       否则短章转屏或注入新正文后会直接跳到最后一页 */
+    const denom = Math.max(0, before - (book ? 2 : 1));
+    const ratio = denom > 0 ? Math.min(1, pos / denom) : 0;
     R.noAnim = true;                     // 重排不是翻页，别连播两次翻页动画
     try {
       pagedKey = '';                     // 强制按新尺寸重排
@@ -4594,7 +4715,9 @@ addEventListener('message', e => {
          layoutPages() 只算分页不碰正文 DOM，定位后渲染一次即可。 */
       layoutPages();
       if (before > 1 && R.pages.length > 1) {
-        R.page = clamp(Math.round(ratio * (R.pages.length - 1)), 0, R.pages.length - 1);
+        let target = clamp(Math.round(ratio * (R.pages.length - 1)), 0, R.pages.length - 1);
+        if (book) target -= target % 2;  // 书本模式的页码必须落在偶数叶
+        R.page = target;
       }
       renderChapter(0);   // 入参是翻页方向（0=淡入），页码已写进 R.page
     } finally { R.noAnim = false; }
@@ -4625,7 +4748,8 @@ addEventListener('message', e => {
   function turnPageOrChapter(d) {
     const s = S.state.settings;
     if (s.pageMode === 'paged') {
-      const np = R.page + d;
+      /* 书本模式一次翻一整跨页（左右两叶） */
+      const np = R.page + d * (isBookMode() ? 2 : 1);
       if (np >= 0 && np < R.pages.length) {
         R.page = np;
         renderChapter(d);
@@ -5044,12 +5168,17 @@ addEventListener('message', e => {
       const r = await checkUpdate(true);
       btn.disabled = false;
       if (r.hasNew) {
+        /* 商店版从 MSIX 启动，装官网 zip 会变成第二份便携版；引导去 Store 更新 */
+        const inStore = !!(S.info && S.info.store && S.info.platform === 'electron');
         if (note) {
           note.className = 'upd-new';
-          note.innerHTML = `发现新版本 <b>v${esc(r.latest)}</b> · 来自 ${esc(r.source)}`;
+          note.innerHTML = `发现新版本 <b>v${esc(r.latest)}</b> · 来自 ${esc(r.source)}` +
+            (inStore ? ' · 商店版请在 Microsoft Store 更新' : '');
         }
-        btn.textContent = '去下载';
-        btn.onclick = () => openExternal(DOWNLOAD_URL);
+        btn.textContent = inStore ? '去商店更新' : '去下载';
+        btn.onclick = () => openExternal(inStore
+          ? 'ms-windows-store://pdp/?ProductId=9P0DD6KZC27S'
+          : DOWNLOAD_URL);
       } else {
         if (note) {
           note.className = 'upd-ok';
@@ -5141,6 +5270,10 @@ addEventListener('message', e => {
           <div class="seg" id="ts-width">${WIDTH_MODES.map(k =>
             `<button data-v="${k}" class="${widthMode(s) === k ? 'on' : ''}">${WIDTH_LABELS[k]}</button>`).join('')}</div>
           <span class="ts-v"></span></div>
+        <div class="ts-row"><span class="ts-k">书本</span>
+          <div class="seg" id="ts-spread">${SPREAD_MODES.map(k =>
+            `<button data-v="${k}" class="${spreadMode(s) === k ? 'on' : ''}">${SPREAD_LABELS[k]}</button>`).join('')}</div>
+          <span class="ts-v"></span></div>
         <div class="ts-row"><span class="ts-k">主题</span>
           <div class="swatches" id="ts-theme">
             <button class="sw ${s.theme === 'paper' ? 'on' : ''}" data-t="paper" style="background:#fbfaf7" title="纸白"></button>
@@ -5189,13 +5322,23 @@ addEventListener('message', e => {
       $$('#ts-width button').forEach(x => x.classList.remove('on'));
       b.classList.add('on'); s.widthMode = b.dataset.v; relayout(); save();
     });
+    $$('#ts-spread button').forEach(b => b.onclick = () => {
+      $$('#ts-spread button').forEach(x => x.classList.remove('on'));
+      b.classList.add('on'); s.spreadMode = b.dataset.v;
+      if (s.spreadMode !== 'off' && s.pageMode !== 'paged') {
+        s.pageMode = 'paged';
+        $$('#ts-mode button').forEach(x => x.classList.toggle('on', x.dataset.v === 'paged'));
+      }
+      if (R.book && R.paras.length) relayoutPagedKeepPage(); else applyReaderStyle();
+      save();
+    });
     $$('#ts-theme .sw').forEach(el => el.onclick = () => {
       $$('#ts-theme .sw').forEach(x => x.classList.remove('on'));
       el.classList.add('on'); setTheme(el.dataset.t); save();
     });
     $('#ts-reset').onclick = () => {
       s.fontSize = 19; s.lineHeight = 1.7; s.paraGapEm = 0.5; s.paraGap = true;
-      s.fontFamily = 'serif'; s.widthMode = 'comfort'; s.typoV = 1;
+      s.fontFamily = 'serif'; s.widthMode = 'comfort'; s.spreadMode = 'auto'; s.typoV = 1;
       applyReaderStyle(); if (R.book && R.paras.length) renderChapter(); save();
       closeModal(); toast('已恢复推荐排版');
     };
@@ -5635,7 +5778,7 @@ addEventListener('message', e => {
       btn.classList.toggle('on', !!on);
       btn.title = on ? '退出全屏 (F11)' : '全屏 (F11)';
     }
-    if (R.book && S.state.settings.pageMode === 'paged') { R.page = 0; renderChapter(0); }
+    if (R.book && S.state.settings.pageMode === 'paged') relayoutPagedKeepPage();
   }
 
   function bindReader() {
@@ -5651,6 +5794,17 @@ addEventListener('message', e => {
       if (R.book && R.paras.length) renderChapter();
       save();
       toast('展示宽度：' + WIDTH_LABELS[next]);
+    };
+    /* 顶栏一键轮换书本模式：自动(横屏) → 双页 → 关闭；竖屏下也能强制双页 */
+    if ($('#r-book')) $('#r-book').onclick = () => {
+      const s = S.state.settings;
+      const next = SPREAD_MODES[(SPREAD_MODES.indexOf(spreadMode(s)) + 1) % SPREAD_MODES.length];
+      s.spreadMode = next;
+      if (next !== 'off' && s.pageMode !== 'paged') s.pageMode = 'paged';
+      applyReaderStyle();
+      if (R.book && R.paras.length) relayoutPagedKeepPage();
+      save();
+      toast('书本模式：' + SPREAD_LABELS[next] + (isBookMode() ? '（左右双页）' : '（当前屏幕不启用）'));
     };
     if (mo.win.onState) mo.win.onState(s => { if (s && typeof s.fullscreen === 'boolean') syncFullscreen(s.fullscreen); });
     // 包一层 Promise.resolve：就算哪天 isFull 返回的不是 Promise，也只丢一个全屏状态，
@@ -5713,6 +5867,12 @@ addEventListener('message', e => {
         if (x >= zoneOf(r) && x <= r.width - zoneOf(r)) { toggleReaderBars(); return; }
       }
       if (!isPaged()) return;
+      /* 书本模式：点左叶上一跨页、右叶下一跨页，和实体书一致 */
+      if (isBookMode()) {
+        if (isAndroidApp() && Math.abs(x - r.width / 2) <= 42) { toggleReaderBars(); return; }
+        turnPageOrChapter(x < r.width / 2 ? -1 : 1);
+        return;
+      }
       // 点击左右两侧翻页：热区随阅读区宽度自适应，手机上约占 2/9 屏宽
       if (x < zoneOf(r)) turnPageOrChapter(-1);
       else if (x > r.width - zoneOf(r)) turnPageOrChapter(1);
@@ -5756,6 +5916,11 @@ addEventListener('message', e => {
       if (!R.book) return;
       clearTimeout(rzT);
       rzT = setTimeout(() => relayoutPagedKeepPage(), 120);
+    });
+    /* 安卓/鸿蒙/iOS 的原生布局事件带 data-orientation/data-layout，
+       听到后立刻按新方向重排，比 resize 防抖更早、更准 */
+    window.addEventListener('moread:layout', () => {
+      if (R.book) relayoutPagedKeepPage();
     });
 
     /* 碰了顶/底栏就重置自动隐藏计时，别看着看着字被收走 */

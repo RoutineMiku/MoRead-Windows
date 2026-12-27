@@ -312,6 +312,8 @@ function registerIpc() {
     platform: process.platform,
     paths: store.dirs(),
     portable: app.getPath('userData') !== path.join(app.getPath('appData'), '墨读'),
+    /* 微软商店版（MSIX）：更新由 Store 推送，应用内「检查更新」应引导去 Store 而不是官网 zip */
+    store: !!process.windowsStore,
     exeDir: path.dirname(app.getPath('exe'))
   }));
   ipcMain.handle('app:openDir', (_e, which) => {

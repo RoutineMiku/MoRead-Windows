@@ -1042,7 +1042,9 @@
       },
       ruleContent: {
         content: rc.content || '',
-        nextContentUrl: rc.nextContentUrl || ''
+        nextContentUrl: rc.nextContentUrl || '',
+        /* 正文替换规则：不少 Legado 书源靠它去掉分页提示/广告或还原段落 */
+        replace: Array.isArray(rc.replace) ? rc.replace : []
       },
       icon: (s.bookSourceName || s.name || '源').slice(0, 1),
       comment: s.bookSourceComment || '',
@@ -1864,15 +1866,30 @@
     return { paras: best ? best.p : [], from: best && best.from };
   }
 
-  /** 一章拆成 (1/3)(2/3)(3/3) 的站：按「下一页」规则或页标自己翻 */
+  /** 一章拆成 (1/3)(2/3)(3/3) 的站：按「下一页」链接、规则或页标自己翻 */
   function nextPageGuess(root, url) {
+    /* 优先认页面上的「下一页」链接：比页码正则通用得多，很多站并没有 x/y 页标记，
+       只放一个 <a href="...">下一页</a>（绝不匹配「下一章」，避免把两章拼一起）。 */
+    let link = '';
+    try {
+      const a = [...root.querySelectorAll('a[href]')].find(x => {
+        const tx = (x.textContent || '').replace(/\s+/g, '');
+        const href = x.getAttribute('href') || '';
+        return /^(下一页|下页|下一頁|next\s*page|next|»|›)$/i.test(tx) && !/^\s*(javascript:|#)/i.test(href);
+      });
+      if (a) link = a.getAttribute('href');
+    } catch (e) { /* 非 HTML 文档没有 querySelectorAll */ }
+    if (link) return link;
+
     const t = ((root.body && root.body.textContent) || '').replace(/\s+/g, '');
-    const pm = /第?[（(]?(\d+)\s*\/\s*(\d+)[)）]?页/.exec(t);
+    const pm = /第?[（(\[]?(\d+)\s*\/\s*(\d+)[)）\]]?页|第(\d+)页\s*共(\d+)页/.exec(t);
     if (!pm) return '';
-    const cur = +pm[1], total = +pm[2];
-    if (!cur || total <= cur || total > 8) return '';
-    if (/_\d+\.html?$/i.test(url)) return url.replace(/_(\d+)(\.html?)$/i, (m, n, ext) => '_' + (cur + 1) + ext);
-    return url.replace(/(\.html?)(\?.*)?$/i, (m, ext, q) => '_' + (cur + 1) + ext + (q || ''));
+    const cur = +(pm[1] || pm[3]), total = +(pm[2] || pm[4]);
+    if (!cur || total <= cur || total > 10) return '';
+    const n = cur + 1;
+    if (/([?&](?:page|p|read|index)=)\d+/i.test(url)) return url.replace(/([?&](?:page|p|read|index)=)\d+/i, '$1' + n);
+    if (/([_/-])\d+(\.s?html?)$/i.test(url)) return url.replace(/([_/-])\d+(\.s?html?)$/i, '$1' + n + '$2');
+    return url.replace(/(\.s?html?)(\?.*)?$/i, (m, ext, q) => '_' + n + ext + (q || ''));
   }
 
   function chapterKey(d) {
@@ -1880,13 +1897,23 @@
     return m ? m[0].replace(/\s+/g, '') : '';
   }
 
-  /** 正文分页合并：不翻页的话，一章只读到三分之一 */
+  /** 页面指纹：以前只用 contentScore（字数分），两页字数接近就会被误判成重复页，
+   *  结果一章只留第一页、后面全丢。现在带上首末段文字与段数，几乎不会误杀。 */
+  function pageSig(paras) {
+    const long = (paras || []).filter(p => p && p.length >= 12);
+    const head = long.slice(0, 2).map(p => p.slice(0, 60)).join('|');
+    const tail = long.slice(-2).map(p => p.slice(-60)).join('|');
+    return [paras.length, Math.round(contentScore(paras)), head, tail].join('~');
+  }
+
+  /** 正文分页合并：不翻页的话，一章只读到三分之一（甚至只剩一页） */
   async function followContentPages(fetchFn, src, root, url, baseParas) {
-    const rule = src.ruleContent.nextContentUrl;
+    const rule = src && src.ruleContent && src.ruleContent.nextContentUrl;
     let paras = baseParas.slice();
     let curRoot = root, curUrl = url;
-    const seen = new Set([contentScore(paras)]);
-    for (let i = 0; i < 6; i++) {
+    const seen = new Set([pageSig(paras)]);
+    let pages = 1, partial = false;
+    for (let i = 0; i < 8; i++) {
       let next = '';
       if (rule) next = first(rule, { doc: curRoot, root: curRoot, html: '', baseUrl: curUrl, json: {}, src });
       if (!next) next = nextPageGuess(curRoot, curUrl);
@@ -1894,21 +1921,49 @@
       const nu = absUrl(curUrl, next);
       if (!nu || nu === curUrl) break;
       let page;
-      try { page = await fetchDoc(fetchFn, nu, src); } catch (e) { break; }
+      try { page = await fetchDoc(fetchFn, nu, src); } catch (e) { partial = true; break; }
       const r2 = doc(page.html);
       /* 有的书源把 nextContentUrl 指到「下一章」：章节号变了就别拼，否则一章里混进下一章 */
       const k1 = chapterKey(curRoot), k2 = chapterKey(r2);
       if (k1 && k2 && k1 !== k2) break;
       const got = extractParas(r2, page.url || nu, src);
-      if (!got.paras.length) break;
-      /* 有的站「下一页」翻出去还是同一页（或者直接翻到下一章），用质量指纹挡一下 */
-      const fp = contentScore(got.paras);
+      /* 抓到空页或只有几个字的错误页（502 / 验证码 / 登录提示）时，
+         宁可标记 partial 也别把残缺正文当完整章缓存住 */
+      if (!got.paras.length || contentScore(got.paras) < 20) { partial = true; break; }
+      /* 有的站「下一页」翻出去还是同一页（或者直接翻到下一章），用指纹挡一下 */
+      const fp = pageSig(got.paras);
       if (seen.has(fp)) break;
       seen.add(fp);
       paras = paras.concat(got.paras);
+      pages++;
       curRoot = r2; curUrl = page.url || nu;
     }
-    return paras;
+    return { paras, pages, partial };
+  }
+
+  /** 书源 ruleContent.replace：Legado 的正文替换规则，常用来删广告行 / 拆页标记 */
+  function applyContentReplace(paras, src) {
+    const rules = src && src.ruleContent && src.ruleContent.replace;
+    if (!Array.isArray(rules) || !rules.length) return paras;
+    let out = paras.slice();
+    for (const r of rules) {
+      const pat = typeof r === 'string' ? r : (r && (r.pattern || r.regex || r[0]));
+      const rep = typeof r === 'string' ? '' : (r && (r.replacement != null ? r.replacement : (r[1] != null ? r[1] : '')));
+      if (!pat) continue;
+      try {
+        const re = new RegExp(String(pat), 'g');
+        const repl = String(rep == null ? '' : rep).replace(/\\n/g, '\n');
+        const next = [];
+        for (const p of out) {
+          const v = String(p).replace(re, repl).trim();
+          if (!v) continue;
+          if (v.indexOf('\n') >= 0) next.push(...v.split(/\n+/).map(s => s.trim()).filter(Boolean));
+          else next.push(v);
+        }
+        out = next;
+      } catch (e) { /* 非法正则直接跳过，不能让整章读不了 */ }
+    }
+    return out;
   }
 
   /**
@@ -1974,7 +2029,9 @@
     }
 
     /* 一章拆成 (1/3)(2/3)(3/3) 的站：把后面几页拼回来 */
-    paras = await followContentPages(fetchFn, src, root, url, paras);
+    const follow = await followContentPages(fetchFn, src, root, url, paras);
+    paras = follow.paras;
+    paras = applyContentReplace(paras, src).filter(s => s && s.trim());
 
     /* 规则什么都没取到（源改版 / 网页书的规则是上一章嗅出来的）时，
        先让「正文识别」自己找一遍，再退回整页文本 —— 直接拿 body 会把导航条当正文。
@@ -1992,7 +2049,7 @@
        先试着从 content 字段里捞明文，实在捞不到就明确告诉用户「这源读不了」。 */
     const jf = jsonContentParas(paras);
     if (jf) return jf;
-    return { paras, title: (root.title || '').trim(), from: got.from };
+    return { paras, title: (root.title || '').trim(), from: got.from, partial: follow.partial };
   }
 
   /** 正文是一段 JSON 信封时：能捞出明文就返回段落，捞不到返回 fail:'json' */
