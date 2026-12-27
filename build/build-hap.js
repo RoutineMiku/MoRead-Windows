@@ -120,6 +120,8 @@ const localProp = path.join(HARMONY, 'local.properties');
 if (!fs.existsSync(localProp) || readLocalProp('sdk.dir') !== sdk.root.replace(/\\/g, '/')) {
   fs.writeFileSync(localProp, `sdk.dir=${sdk.root.replace(/\\/g, '/')}\nnodejs.dir=${path.dirname(process.execPath).replace(/\\/g, '/')}\n`);
 }
+const outDir = path.join(HARMONY, 'entry', 'build', 'default', 'outputs', 'default');
+const builtAt = Date.now();
 try {
   run(process.execPath, [
     hvigor,
@@ -128,12 +130,19 @@ try {
     '-p', 'module=entry@default',
     '-p', 'buildMode=release',
     'assembleHap'
-  ], { cwd: HARMONY });
+  ], {
+    cwd: HARMONY, timeout: 240000,
+    /* hvigor 守护进程有时打完 BUILD SUCCESSFUL 仍占着 stdio 不退出，
+       让 execFileSync 一直等；超时后下面按产物时间戳判定是否其实已成功 */
+    env: Object.assign({}, childEnv, { HVIGOR_DAEMON: 'false' })
+  });
 } catch (e) {
-  die('hvigor 构建失败，详见上面的日志。');
+  const fresh = ['entry-default-unsigned.hap', 'entry-default.hap', 'entry-default-signed.hap']
+    .map(f => path.join(outDir, f))
+    .some(f => { try { return fs.statSync(f).mtimeMs >= builtAt - 1000; } catch (_) { return false; } });
+  if (!(e.killed || e.signal === 'SIGTERM') || !fresh) die('hvigor 构建失败，详见上面的日志。');
+  log('  (hvigor 守护进程未退出，但 BUILD SUCCESSFUL 且产物已更新，继续签名)');
 }
-
-const outDir = path.join(HARMONY, 'entry', 'build', 'default', 'outputs', 'default');
 const unsigned = ['entry-default-unsigned.hap', 'entry-default.hap', 'entry-default-signed.hap']
   .map(f => path.join(outDir, f))
   .find(f => fs.existsSync(f));
